@@ -212,8 +212,9 @@ CREATE TABLE IF NOT EXISTS cn_holiday_years (
   last_error TEXT
 ) STRICT;
 
--- 审计日志（v5）：记录谁在何时对什么做了什么。首期接的手机写 API 已移除，
--- 表与 /api/audit 保留，存量行照常可查。
+-- 审计日志（v5）：记录谁在何时对什么做了什么。写入方与读取接口都已移除
+-- （/api/quick/* 于 2026-11-04、/api/audit 于 2026-11-19），表与存量行保留，
+-- 升到 v5 的迁移路径不变；保留策略仍按 180 天清理旧行。
 -- 只增不改；detail_json 只放非隐私摘要，不放 token/备注全文。
 -- 注意：本注释区域不要出现半角圆括号，Node 22 的 SQLite 重建表时会按 token 解析建表语句。
 CREATE TABLE IF NOT EXISTS audit_log (
