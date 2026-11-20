@@ -1135,11 +1135,17 @@ describe("schedule 工具：更新不静默丢提醒", () => {
         startDate: date,
         time,
         allDay: false,
-        recurrence: recurring ? { freq: "daily", interval: 1 } : null,
+        // 先按循环创建、再改库落成一次性：凌晨 0~2 点跑测试时 now-2h 会落到昨天，
+        // P2-3 会拒绝「一次性 + 过期日期」，拿它当夹具会让整套用例按运行时刻变红。
+        // 各用例真正用到的只有重建出来的 occurrence 行，日程行本身是不是一次性靠这条 SQL 决定。
+        recurrence: { freq: "daily", interval: 1 },
         remindOffsets: [0],
         resendMinutes,
         workdayFilter: "any",
       });
+      if (!recurring) {
+        env.db.prepare("UPDATE schedules SET recurrence_json = NULL WHERE id = ?").run(created.id);
+      }
       env.db.prepare("DELETE FROM occurrences WHERE schedule_id = ?").run(created.id);
       const event = DateTime.fromISO(`${date}T${time}`, { zone: TZ }).toUTC().toISO() ?? "";
       const insert = env.db.prepare(

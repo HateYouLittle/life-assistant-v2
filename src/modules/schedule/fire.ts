@@ -69,8 +69,8 @@ function decorationFor(db: DatabaseSync, schedule: ScheduleRow): ReminderDecorat
  * 置 cancelled（与 skip 同一终态，物化不会复活）。打卡、巡检这类每日提醒没做就是没做，
  * 不该一直留在早报的「逾期未完成」里越积越多。
  *
- * 不碰：一次性待办（没有下一次，必须一直追）、截止型（设了 escalation，本来就要持续加压）、
- * 生日/纪念日（没有完成语义，提醒行到点即 notified，不进议程以外的逻辑）、
+ * 不碰：一次性待办（没有下一次，由 expireStaleOnceTodos 单独收尾）、截止型（设了 escalation，
+ * 本来就要持续加压）、生日/纪念日（没有完成语义，提醒行到点即 notified，不进议程以外的逻辑）、
  * 以及被 snooze 到今天或以后的行（due_at 仍未过今天零点）。
  * 返回作废的行数。
  */
@@ -99,6 +99,62 @@ export function expireStaleRecurringTodos(db: DatabaseSync, at: DateTime = now()
     updateNextRunAt(db, id);
   }
   return expired;
+}
+
+/**
+ * 一次性待办过了当天仍未处理、且已没有任何待发提醒时，置 `cancelled`（作废）。
+ *
+ * 它与「循环待办过了当天就作废」是同一口径的一体两面：循环待办作废的是**那一次发生**
+ * （系列还有下一次），一次性待办作废的是**整条日程**（它没有下一次）。不收敛的话，
+ * 这些行会永远停在 active、不再产出任何提醒，只能靠 `doctor --live` 的 warn 提醒用户
+ * 手工收尾 —— 真实库里一周就积了 2 条，其中一条用户干脆又建了条新的来绕行。
+ *
+ * 为什么是 cancelled 而不是 done：`done` 表示「用户完成了」，这里只是「过期没做」；
+ * `update` 明确拦住「已完成的待办不能重新激活」，置 done 会让用户再也捡不回来。
+ * cancelled 是软删态：`list {status:"cancelled"}` 仍查得到，改日期 + 置 active 可复活
+ * （P2-3 守卫会要求先把日期改到今天或以后），保留策略 180 天后按「已取消日程」清理。
+ *
+ * 不碰：还有 pending 行（含 snooze 到明天、延后到期的提醒 —— 用户明确说过还要提醒）；
+ * 设了 escalation 的截止型（设计上持续加压到 complete）；非 todo（生日/纪念日无完成语义）；
+ * 农历一次性（start_date 为 NULL，过期日无从判定）；今天及以后的一次性待办。
+ * 返回作废的行数。
+ */
+export function expireStaleOnceTodos(db: DatabaseSync, at: DateTime = now()): number {
+  const today = at.setZone(TZ).toISODate() as string;
+  const rows = db
+    .prepare(
+      `SELECT s.id AS id, s.title AS title FROM schedules s
+       WHERE s.status = 'active' AND s.kind = 'todo' AND s.calendar = 'solar'
+         AND s.recurrence_json IS NULL AND s.escalation_json IS NULL
+         AND s.start_date IS NOT NULL AND s.start_date < ?
+         AND NOT EXISTS (
+           SELECT 1 FROM occurrences o WHERE o.schedule_id = s.id AND o.status = 'pending'
+         )
+       ORDER BY s.start_date, s.id`,
+    )
+    .all(today) as { id: string; title: string }[];
+  if (rows.length === 0) return 0;
+  const ts = nowIso();
+  const update = db.prepare(
+    `UPDATE schedules SET status = 'cancelled', next_run_at = NULL, updated_at = ?
+     WHERE id = ? AND status = 'active'`,
+  );
+  const closed: { title: string }[] = [];
+  for (const row of rows) {
+    if (Number(update.run(ts, row.id).changes) > 0) closed.push(row);
+  }
+  if (closed.length > 0) {
+    const shown = closed
+      .slice(0, 5)
+      .map((r) => `「${r.title}」`)
+      .join("、");
+    logger.info(
+      `一次性待办过期作废 ${closed.length} 条（过了当天仍未处理、已无待发提醒）: ${shown}${
+        closed.length > 5 ? " 等" : ""
+      }`,
+    );
+  }
+  return closed.length;
 }
 
 /** 错过补发清理：每个日程只保留最近一次过期的 pending，其余取消 */
@@ -489,6 +545,7 @@ export async function tickSchedules(
   catchupSweep(db);
   const expired = expireStaleRecurringTodos(db, at);
   if (expired > 0) logger.info(`循环待办过期作废 ${expired} 条（前一天及更早未完成的发生）`);
+  expireStaleOnceTodos(db, at);
   await fireDue(db, services, at);
   const active = db
     .prepare("SELECT * FROM schedules WHERE status = 'active'")
