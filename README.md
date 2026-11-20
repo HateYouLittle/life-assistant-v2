@@ -9,7 +9,7 @@
 | 天气 | QWeather 实时 / 7 日预报 / 官方预警；出行模式（行程期间自动切到目的地） |
 | 空气质量 | QWeather 国标 AQI（cn-mee）、PM2.5/PM10 |
 | 每日简报 | 每日 07:00（可配）确定性组装，无 LLM；含今日日程与下个假期倒计时；21:00 晚报（可配）给明日天气与明日日程。循环待办过了当天未完成即作废（不计逾期），当天 20:00 未完成会再追提醒一次 |
-| 日程 | 待办/生日/纪念日，公历+农历（闰月策略、腊月三十顺延）、按法定工作日/节假日重复；`snooze`/`skip` 处置单次（`skip` 对一次性待办即收尾，见下），`complete` 对循环默认只完成当前一次（`all: true` 才结束系列） |
+| 日程 | 待办/生日/纪念日，公历+农历（闰月策略、腊月三十顺延）、按法定工作日/节假日重复；`snooze`/`skip` 处置单次（`skip` 对一次性待办即收尾，见下），`complete` 对循环默认只完成当前一次（`all: true` 才结束系列）；一次性待办过了当天仍未处理会自动作废（`cancelled`，可改日期复活），不留「active 但永不提醒」的死行 |
 | 节假日 | 大陆法定节假日/调休日历，每日 02:00 自动抓取校验（数据源 `NateScarlet/holiday-cn` 的 jsDelivr / GitHub raw；无外网时 `workday/holiday` 过滤的日程会暂停并在状态页 `holidays.failed` 显示原因；次年数据未发布记 `pending` 而不是失败） |
 | 记账 | 家庭/个人多账本、只记支出（可编辑已记支出）、CSV 导出（已做公式注入防护）、分类字典/别名（「吃饭」自动归到「餐饮」）；默认账本/常用分类降低摩擦。记账本身不推送，晚报末尾附一句「今天记了 N 笔，共 ¥X」；周报/月报只在聊天里问时由 `expense summary` 给 |
 | 周期账 | `bill` 模板（名称/金额/分类/账本/周期）到期推「该交话费了 ¥50（通讯）」——复用 schedule 的物化与提醒链路，到期日按日号锚定（31 日模板在小月取当月最后一天）；回「交了」走 `bill pay`（或 `schedule complete` 自动挂钩）一步完成提醒并入账，同一期幂等只入一笔；`pause` / `resume` 停用与恢复 |
@@ -19,10 +19,10 @@
 | 部署安全 | 单实例锁（原子创建/接管）、umask 077（daemon 与 `db:backup` / `db:restore` / `db:cleanup:preview` / `db:fingerprint` 等 CLI 同口径；doctor 只收紧 umask；库/备份 0600）、Host/Origin 守卫（DNS rebinding 防护）、`REQUIRE_AUTH` 强制鉴权、`WEB_ALLOWED_HOSTS` 放行名单 |
 | 运维端点 | `GET /metrics`（Prometheus 文本，master token）与 `GET /readyz`（外部监控，无需凭据） |
 
-相对 v1 的主要变化：**单守护进程**（去掉 stdio 查询进程与 scheduler 的双进程并发防护）；**46 个工具收敛为 8 个**（域内 action 参数化）；**舍弃**油价、共享账本角色、生活指数、自动化 DSL、Open-Meteo 多源回退、React 仪表盘；通知改为 **Markdown 表格**渲染（微信/企业微信；QQ 经 Hermes 已渲染）。
+相对 v1 的主要变化：**单守护进程**（去掉 stdio 查询进程与 scheduler 的双进程并发防护）；**46 个工具收敛为 8 个**（域内 action 参数化）；**舍弃**油价、共享账本角色、生活指数、自动化 DSL、Open-Meteo 多源回退、React 仪表盘；通知改为**手机一屏可读的 1–4 行纯文本**（2026-11-04 裁剪，去掉表格与长报告）。
 
 阶段进度与后续路线图见 [ROADMAP.md](ROADMAP.md)（当前：v2.0.0 / schema v6，阶段一「可靠性 + 安全基线 + 每日闭环」与阶段二「个人化入口 + 通知治理 + 可观测性」已完成）。
-手机/公网访问（局域网 + NAS Lucky 反代）的目标架构与施工清单见 [docs/remote-access.md](docs/remote-access.md)（阶段二功能已落地，Lucky 侧施工尚未开始）。
+手机/公网访问（局域网 + NAS Lucky 反代）的设计与施工清单见 [docs/remote-access.md](docs/remote-access.md)（**当前未采用**：2026-11-20 起主实例只绑回环、没有公网入口；该文保留作备选方案）。
 
 ## 安装
 
@@ -100,7 +100,6 @@ daemon 就绪后：
   | `/api/deliveries` | `limit`、`offset` | 投递计数、近 7 天分布与记录（分页同上） |
   | `/api/holidays` | `year` | 假期/调休安排与接下来的假期 |
   | `/api/budget` | `month`（YYYY-MM） | 家庭账本预算对照与可执行建议（未设预算的账本只给提示） |
-  | `/api/audit` | `limit`、`offset` | 写接口审计（master 全量、Profile 仅自己；detail 不含备注全文） |
 
 - `X-Hermes-Profile` 头决定 Profile；缺省为 `default`（配置了 `PROFILE_TOKENS_JSON` 时 Profile token 以 token 绑定为准，该头只在 master/未配置 token 时生效）
 - MCP 会话：空闲 2 小时回收、最多 200 个；daemon 重启后旧 `mcp-session-id` 一律返回 404，
@@ -128,7 +127,10 @@ hermes mcp add life-assistant --command node \
 
 **方式 B：HTTP 直连**（若 Hermes 支持远程 MCP）：直接填 `http://127.0.0.1:3080/mcp`，headers 里加 `X-Hermes-Profile`；配了 token 时再加 `Authorization: Bearer <WEB_API_TOKEN>`。
 
-Skill 安装：将 `skill/SKILL.md` 复制到该 Profile 的 `skills/life-assistant/` 目录。
+Skill 安装：`skill/SKILL.md` 是**通用的权威源**，不要手工把它复制成安装副本。仓库外可以放一份
+本机专属的 overlay（`~/.hermes/skill-overlays/<profile>.md`：推送目标 ID、真实域名、个人记账约定等，
+不进公开仓库），然后用 `npm run skill:sync` 把 `base + overlay` 拼成安装副本；`npm run skill:check`
+做漂移检测（有差异退出码 1）。没有安装副本/overlay 的环境（如 CI）会安静跳过。
 
 ### 主动推送（微信/企业微信等）
 
@@ -292,11 +294,11 @@ npm run db:cleanup:preview   # 零业务删除预演：occurrence 与保留策�
 > `db:backup` / `db:restore` / `db:fingerprint` / `db:cleanup:preview` / `doctor` 跑的是 `dist/` 里的构建产物，先
 > `npm run build`（或改用对应的 `dev:*` 变体直接跑源码）。
 
-结构：`src/core`（database/fingerprint/audit/registry/jobs/lock/security/auth/http/logger/logrotate/metrics/ratelimit/settings/notify/notify-prefs/channels/render/qweather/qweather-jwt/holiday/recurrence/retention/backup）、`src/modules`（weather/holiday/schedule/bookkeeping/bills/notify/maintenance，经 `modules/index.ts` 注册，核心不反向依赖）、`src/server`（status/page/page-script/details/budget/ops，状态页、只读 API 与运维端点）、`src/daemon.ts`、`src/stdio.ts`、`src/config.ts`、`src/time.ts`、`src/backup.ts`、`src/restore.ts`、`src/doctor.ts`、`src/fingerprint.ts`、`src/cleanup-preview.ts`。
+结构：`src/core`（database/fingerprint/registry/jobs/lock/security/auth/http/logger/logrotate/metrics/ratelimit/settings/notify/notify-prefs/channels/render/qweather/qweather-jwt/holiday/recurrence/retention/backup）、`src/modules`（weather/holiday/schedule/bookkeeping/bills/notify/maintenance，经 `modules/index.ts` 注册，核心不反向依赖）、`src/server`（status/page/page-script/details/budget/ops，状态页、只读 API 与运维端点）、`src/daemon.ts`、`src/stdio.ts`、`src/config.ts`、`src/time.ts`、`src/backup.ts`、`src/restore.ts`、`src/doctor.ts`、`src/fingerprint.ts`、`src/cleanup-preview.ts`。
 
 ## 设计要点
 
-- **单写者**：所有 SQLite 写入收敛到 daemon，WAL + 严格 schema（STRICT 表、CHECK、外键）。schema 版本记在 `meta.schema_version`，启动时逐级自动升级（只做附加式加列/加表，升级失败即拒绝启动）；库版本高于程序时同样拒绝启动。注意 `schedules.escalation_json` 是有意只走幂等补列、不提升版本的（重建 `schedules` 会牵动 `occurrences` 外键与 `kind` 的 CHECK），因此 `schema_version` 表示「升级阶梯走到了哪一级」，而非表结构的完整指纹。迁移整体包在单个事务里（失败整笔回滚，不会留下「版本号前滚了、列还没补」的半升级库）；前滚前若传了备份目录，会先 `VACUUM INTO` 一份 `life-assistant-pre-v<旧版本>-<时间戳>.db` 快照，备份失败则拒绝启动；活动账本名唯一索引建不出来同样拒绝启动（宁可停，也不让同名账本串范围）。schema v4 新增 `job_runs` 与 `expenses/schedules.client_token`（写路径幂等键）；v5 新增 `audit_log`（写接口审计）与 `meta.schema_fingerprint`（结构指纹对账，漂移会 warn，`npm run db:fingerprint` 可查）；v6 新增 `recurring_bills`（周期账模板，到期提醒复用一条 `schedules` 循环待办，删日程时 `schedule_id` 置 NULL、模板保留）。
+- **单写者**：所有 SQLite 写入收敛到 daemon，WAL + 严格 schema（STRICT 表、CHECK、外键）。schema 版本记在 `meta.schema_version`，启动时逐级自动升级（只做附加式加列/加表，升级失败即拒绝启动）；库版本高于程序时同样拒绝启动。注意 `schedules.escalation_json` 是有意只走幂等补列、不提升版本的（重建 `schedules` 会牵动 `occurrences` 外键与 `kind` 的 CHECK），因此 `schema_version` 表示「升级阶梯走到了哪一级」，而非表结构的完整指纹。迁移整体包在单个事务里（失败整笔回滚，不会留下「版本号前滚了、列还没补」的半升级库）；前滚前若传了备份目录，会先 `VACUUM INTO` 一份 `life-assistant-pre-v<旧版本>-<时间戳>.db` 快照，备份失败则拒绝启动；活动账本名唯一索引建不出来同样拒绝启动（宁可停，也不让同名账本串范围）。schema v4 新增 `job_runs` 与 `expenses/schedules.client_token`（写路径幂等键）；v5 新增 `audit_log`（历史写接口审计表，写入方与读取接口均已移除、表和存量行保留）与 `meta.schema_fingerprint`（结构指纹对账，漂移会 warn，`npm run db:fingerprint` 可查）；v6 新增 `recurring_bills`（周期账模板，到期提醒复用一条 `schedules` 循环待办，删日程时 `schedule_id` 置 NULL、模板保留）。
 - **模块契约**：模块注册 `tools / jobs / tick / onStart` 四个扩展点；调度保证 tick 不重叠；核心不 import 模块内部。非 MCP 调用方（HTTP 子应用，如手机快捷入口）改为经 `registry.invokeTool(name, args, ctx)` 调工具 —— 按名取 def、用模块自己的 zod raw shape 校验参数（参数校验强度只增不减），不再直接 import 模块 handler（P2-24，`tests/registry.test.ts` 的静态扫描已覆盖 core 与 server 两层，例外逐条白名单）。8 个 action 参数化工具统一到「`action` 为规范名、`view` 为兼容别名」，`air_quality` 与 `weather {action:"air"}` 共用同一实现；与当前 action 无关的字段会**显式拒绝**（`未知字段: X（action=Y 不接受）`）而不是静默忽略（P2-20 / P2-21）。
 - **recurrence 引擎**：自研纯函数替代 rrule，只覆盖 daily/weekly/monthly/yearly × 农历 + 工作日过滤；漏触发只补最近一次。
 - **outbox**：通知 + 投递记录同事务写入；发布即触发投递；静默时段只拦主动推送；带 `expiresAt` 的通知（气象预警）到点仍未投出即作废，不会在静默时段结束后补投一条已经失效的告警（通知本身保留，`notify.pull` 仍可取到）。投递通道由 `src/core/channels.ts` 抽象：`webhook` 逐字保留原 HMAC V2 协议与重试语义，`log` 只写进程日志（本地联调用）；路由的 `channel` 字段缺省为 `webhook`，旧 `push_route` 数据不需要迁移。重启恢复（P2-10）：`sending` 行若落在「请求已发出、终态未落库」窗口，只有 `webhook`（对端按 `X-Request-ID` 去重）会复位重发，其余（`log`、已移除的旧通道、路由缺失）一律判 `fallback` 终态并保留 `request_started_at`（`requeueRoute` 不会自动捞回），需要人工 `notify.retry` 重发 —— 宁可少发一条，也不重复打扰。`notify {action:"cancel"}` 的回执按真实投递状态分档（已取消 n 条 / 没有投递记录 / 已发出 / 仍有 m 条在途拦不住），不再一律回「已取消…待投递」（P2-26）。
@@ -307,9 +309,9 @@ npm run db:cleanup:preview   # 零业务删除预演：occurrence 与保留策�
 - **部署安全基线**：启动先原子取 `daemon.lock`（写完整临时文件后 `link` 抢占；锁内容含 pid + 进程启动时间 + 随机 token，接管前做「pid 存活 + 启动时间一致 + token 一致」三重交叉校验：pid 存活但启动时间不符判为 pid 复用并按失效锁原子接管并 warn，读不到启动时间时保守拒绝启动并给出「疑似 pid 复用，确认后删除锁」指引，P2-11）再开库 —— 两个 daemon 同时跑会让 outbox 重复投递；`umask(0o077)` 并把数据目录/库/备份收紧到 0700/0600，daemon 与 `db:backup` / `db:restore` / `db:cleanup:preview` / `db:fingerprint` 等会建库/备份的 CLI 同口径（库不存在时只收紧 umask、不 chmod 可能写错的目录；doctor 只收紧 umask，不改用户现有文件权限）；HTTP 入口统一校验 Host（缺失或不在允许名单即 403）与 Origin（存在时必须同源，CLI/agent 这类无 Origin 的请求放行），挡 DNS rebinding 与跨站请求；`REQUIRE_AUTH=1` 让回环部署也强制 token。
 - **QWeather 请求治理**：按数据类型短 TTL 缓存（`CACHE_TTL_MS`：实时 20min / 逐天 2h 且取 `min(2h, 距本地次日 00:00)` / 空气质量 45min，只有成功响应才写缓存；预警的缓存 TTL 跟随 `ALERT_WATCH_CRON` 间隔 +30s（复杂 cron 回退 15min）——工具查询仍用 10min，巡检不再每轮穿透缓存、日请求量约减半）；同进程并发上限 3；仅对 429/5xx 与网络故障做指数退避（`2^c` 秒 + 抖动，c 上限 10），**4xx 一律立即抛出** —— 官方明确反复重试错误请求会被判定为攻击并冻结账号。认证优先 JWT（EdDSA），API KEY 保留回退。**GeoAPI 结果不得落盘缓存/批量存储/建索引**（官方版权限制），只允许进程内 memo —— 唯一例外是用户经 `weather locate` **显式选定的位置会作为该 Profile 的配置长期保存**（`settings.location`），属用户主动设置而非缓存/批量索引，供后续查询与每日简报复用；`weather travel` 设置的出行计划同理，只保存城市/经纬度与起止日期（`settings.travel_plan`），生效期间直接复用、**不再请求 GeoAPI**。
 - **主动推送**：定时任务组装**确定性**通知（无 LLM），走 outbox 投递，正文一律是**手机一屏看完的 1–4 行纯文本**（没有内容的行整行省略，不写「无」「未知」）：每日早报与调休/补班提醒 07:00、晚报 21:00（可配）、到点提醒、气象预警巡检每 20 分钟（缓存 TTL 跟随巡检间隔）；节假日数据刷新 02:00、内置备份 03:00、WAL checkpoint 03:15、历史 occurrence 回收 04:30、保留策略清理 04:50、日志轮转 04:55。早报：天气一行（带伞/温差/预警/污染只在需要时追加）+「📌 今天：」待办一行（最多 4 条，逾期不列）+ 7 天内生日/纪念日一行 + 明天补班/放假或 7 天内假期倒计时一行。晚报：明天天气 + 明天待办 + 明天补班/放假 + 今天记账一句话。**当天补班只由调休模块的独立通知承载**，早报不重复。预警与补班都靠 `dedupe_key` 去重（预警按「id + 级别」，级别升级会再推一次、降级不重推；补班按「事件 + 日期」），静默时段在投递层统一拦截。12-25~12-31 跨年区间若**下一年度**数据未就绪一律按 `unknown` 暂停物化（不按星期兜底猜），数据到达后自动复核该窗口的 pending 行（P2-5）；出行模式生效期间，简报与预警巡检自动改用目的地城市，天气行标注「（出行中）」。
-- **结构指纹与审计**：启动时对 `sqlite_master` 做一次规范快照并记入 `meta.schema_fingerprint`，与上次启动对比——不一致会 warn（手工 ALTER/升级异常的早期信号），`npm run db:fingerprint` 打印 computed/stored/match，`doctor` 也会检查；它是「结构漂移」检测，不是完整性校验（完整性靠 `quick_check`）。历史上写接口（`/api/quick/*`）成功后写 `audit_log`（身份/动作/对象/摘要，不含备注全文与 token）；该接口与 `/a/*` 签名链接已于 2026-11-04 移除，因此 `audit_log` **目前没有写入方**（历史行仍在，由保留策略按日清理），`GET /api/audit` master 看全部、Profile 只看自己。
+- **结构指纹与审计**：启动时对 `sqlite_master` 做一次规范快照并记入 `meta.schema_fingerprint`，与上次启动对比——不一致会 warn（手工 ALTER/升级异常的早期信号），`npm run db:fingerprint` 打印 computed/stored/match，`doctor` 也会检查；它是「结构漂移」检测，不是完整性校验（完整性靠 `quick_check`）。`audit_log`（schema v5）是历史遗留：曾由 `/api/quick/*` 写入（身份/动作/对象/摘要，不含备注全文与 token），该接口与 `/a/*` 签名链接于 2026-11-04 移除后即**没有写入方**，读取接口 `GET /api/audit` 也于 2026-11-19 随死代码一并删除（表与存量行保留，`sqlite3` 可查，保留策略仍按 180 天清理）；写类工具用 `client_token` 幂等，不要指望审计表留痕。
 - **备份与恢复**：`src/core/backup.ts` 的 `runBackup` 同时服务手动 CLI（`npm run db:backup`）与 `maintenance.daily_backup` job（`BACKUP_CRON`，默认 03:00）：`VACUUM INTO` 先写唯一临时名 `<name>.partial-<pid>-<随机>`，通过 `quick_check` 与 `meta.schema_version` 自校验后再以 `link` 原子发布成规范名（失败只留临时文件，坏备份绝不冒充可用）；成功后写 `<name>.verified` 旁车标记（schema 版本/校验时间/大小），`backupStatus` 的零开库口径据此给出 `latestVerified`，`doctor --live` 仍以现场校验为准。按 `BACKUP_KEEP`（默认 14）清理最旧文件时连带清理旁车。停机期间错过的备份由启动补发补跑一次。schema 前滚前（daemon 与各 CLI 打开老库）会先落一份 `life-assistant-pre-v<旧版本>-<时间戳>.db`。`npm run db:restore` 复用同一份校验（并额外做 `integrity_check` + `foreign_key_check` 的 thorough 校验，选目标与恢复后复验口径一致）：`--latest`（缺省）只在规范命名的备份里选，`--file` 指定，`--dry-run` 只预演；锁里的 daemon 仍存活时直接拒绝，覆盖前把当前库留底为 `life-assistant-pre-restore-<时间戳>.db`，恢复后清 `-wal`/`-shm` 并重新校验。备份新鲜度（>36h warn、>7 天 fail）与命名异常由 `doctor --live` 检查。
-- **用量与保留**：QWeather 上游请求按本地日计数（含重试、缓存命中不计），状态页「今日天气请求」与 `/api/status` 的 `qweather_usage` 可见，daemon 重启从库里的计数继续累加 —— 官方 2027-02-01 起限制 API KEY 日请求量，没有计量就无从判断余量。保留策略（每日 04:50）只删**已读且投递已终结**的通知（含级联的投递记录）、**已取消超 180 天**的日程、以及 **180 天前的 `audit_log`**（写接口每次成功都留一行，不收敛必然膨胀；更早的记录在备份库里）；未读通知、仍有待投递的通知、使用 `recurrence.count` 的日程一律保留。**月报通知也不清理**：它的 `dedupe_key` 是月报补发判定的唯一持久证据，删掉会让 7~12 个月前的月报被误判成「从未推送过」。状态页「备份」卡片只读旁车（零开库）给出份数、最新一份大小/时间与 trusted/untrusted/missing 三态校验结论。
+- **用量与保留**：QWeather 上游请求按本地日计数（含重试、缓存命中不计），状态页「今日天气请求」与 `/api/status` 的 `qweather_usage` 可见，daemon 重启从库里的计数继续累加 —— 官方 2027-02-01 起限制 API KEY 日请求量，没有计量就无从判断余量。保留策略（每日 04:50）只删**已读且投递已终结**的通知（含级联的投递记录）、**已取消超 180 天**的日程、以及 **180 天前的 `audit_log`**（历史遗留表，没有写入方，只做存量收敛；更早的记录在备份库里）；未读通知、仍有待投递的通知、使用 `recurrence.count` 的日程一律保留。**月报通知也不清理**：它的 `dedupe_key` 是月报补发判定的唯一持久证据，删掉会让 7~12 个月前的月报被误判成「从未推送过」。状态页「备份」卡片只读旁车（零开库）给出份数、最新一份大小/时间与 trusted/untrusted/missing 三态校验结论。
 - **分类字典**：`expense {action:"categories"}` 查看字典与近 90 天用量，`expense {action:"category_alias", category:"餐饮", alias:"吃饭"}` 建别名；`expense add/update` 写入前会把别名（大小写/空白折叠）归一成标准名，未知分类保持自由文本，**不改历史数据**。字典按 Profile 存储（`settings.expense_categories`），不同人的别名互不影响。
 - **CSV 防注入**：`expenseCsv` 的所有文本列在 `trimStart` 后若以 `= + - @ 制表符 回车` 开头，一律前置 `'`（数字/日期列不动），Excel/Sheets 打开不会把备注当公式执行；MCP export 与 `/api/expenses.csv` 共用同一实现。
 - **预算看板**：状态页「预算」卡片（`GET /api/budget`、`/api/status.budget` 同源）展示每个家庭账本的总额进度条（超支红、花速过快黄）、分类预算前 6 项与**可执行建议**：未设预算给设置方法；已超支给差额；按时间进度算出的 pace > 1.1 给「按当前速度会超支约 ¥Y，剩余 Z 天建议日均 ≤ ¥W」；否则给剩余与天数。建议文案全部由服务端生成（`src/server/budget.ts` 纯函数），页面不重复实现口径。
@@ -381,10 +383,10 @@ npm run db:cleanup:preview   # 零业务删除预演：occurrence 与保留策�
 
 31. **日志轮转是 copytruncate，不是 reopen**：daemon 无法控制 launchd 持有的 stdout/stderr fd，所以只能「先复制副本再清空原文件」；copy 与 truncate 之间新写入的日志可能只落在一处（凌晨低峰执行，概率很低）。要做零丢失需 daemon 自己管理日志文件（重定向改由进程内 reopen），属后续工作。`freedBytes` 指活动日志归零量，不是净磁盘释放（副本仍占盘，按 `LOG_KEEP` 删旧才真正释放）。
 
-32. **`audit_log` 目前只增不清**：原先只有手机快捷入口会写入（该入口已于 2026-11-04 移除，表与存量行保留），个人规模量级可忽略；保留策略尚未接管（后续按天数清理或归档）。`/api/audit` 的 master 能看到所有 Profile 的审计 detail（含账本名/标题，但不含备注全文与 token）；Profile 只能看自己的。结构指纹是「上次启动结构 vs 当前结构」的对账，无法发现从未经过本程序的结构（首次启动/恢复旧快照后基线即当前结构）；回滚到 `pre-v4` 快照会丢掉升级后的 `audit_log` 行与指纹状态，属预期。
+32. **`audit_log` 是空转的历史表**：写入方随 `/api/quick/*`（2026-11-04）移除，读取接口 `/api/audit` 于 2026-11-19 随死代码删除；表与存量行按「附加式迁移不回退」保留，保留策略仍会清理 180 天前的行。别指望它留痕 —— 写类工具的幂等靠 `client_token`。结构指纹是「上次启动结构 vs 当前结构」的对账，无法发现从未经过本程序的结构（首次启动/恢复旧快照后基线即当前结构）；回滚到 `pre-v4` 快照会丢掉升级后的 `audit_log` 行与指纹状态，属预期。
 
 33. ~~**OpenClaw 共享 Gateway 的隔离是「目标绑定」而非「凭据隔离」**~~ —— openclaw 通道已于 2026-11-04 移除。仍保留的近似：重启恢复的「通道是否幂等」按该 Profile **当前生效路由**反查（`deliveries` 没有 channel 列），崩溃前后若用户换过通道（如 `log` → `webhook`），可能把非幂等行误判成幂等——概率极低，精确化需给 `deliveries` 加列（P2-10 已知近似）。
 
 34. **P2-3 只拦新写入，不改存量死行**：`add`/`update` 现在会明确拒绝「公历一次性 + `start_date` 早于今天」，但**此前已写入**的同类行保持原样（`status='active'`、`next_run_at=null`、永不提醒），本次不做自动收尾、也不告警。自查 SQL（把 `date('now','+8 hours')` 换成当天即可）：
     `SELECT id, profile_id, title, start_date FROM schedules WHERE recurrence_json IS NULL AND calendar='solar' AND start_date < date('now','+8 hours') AND status='active';`
-    这类行按语义应显式收尾（`complete all=true` 或 `delete`）或改日期。**`doctor --live` 已把它变成一项 warn 检查**（列出 id/profile/title 并给收尾指引，只报不改数据，N-1）；自动清扫仍未做。
+    这类行按语义应显式收尾（`complete all=true` 或 `delete`）或改日期。2026-11-19 起，**一次性待办**（`kind=todo`、公历、无循环、无 `escalation`、已无 pending 提醒）过了当天会被 tick 自动作废为 `cancelled`（软删：`list {status:"cancelled"}` 可查，改日期 + 置 `active` 可复活；作废逻辑在 `src/modules/schedule/fire.ts` 的 `expireStaleOnceTodos`）。**仍不自动收尾**的是截止型（持续加压到 complete）、非 todo（生日/纪念日无完成语义）与农历一次性行，它们继续由 **`doctor --live` 的 warn 检查**兜底（列出 id/profile/title 并给收尾指引，只报不改数据，N-1）。

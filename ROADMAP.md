@@ -1,6 +1,6 @@
 # 路线图与进度
 
-> 当前版本 **v2.0.0** · 数据库 **schema v6** · 最后更新 **2026-11-12**
+> 当前版本 **v2.0.0**（tag `v2.0.0`）· 数据库 **schema v6** · 最后更新 **2026-11-19**
 >
 > 口径：以已合入 `main` 的实现为准。完成一项就勾选、补 commit 与落点，并更新顶部「最后更新」。
 > 详细分析与逐项证据（真实库采样、file:line）见 `~/workspace/tasks/life-assistant-review-2026-10/feature-proposal-2026-10-20.md`
@@ -15,7 +15,7 @@ CI 在 Node 22.16.0 / 22 / 24 三档矩阵全绿（`.github/workflows/ci.yml`）
 | # | 事项 | 状态 | 落点 |
 |---|---|---|---|
 | 1 | `job_runs` 运行记录 + 启动补发 + 状态页任务卡片 + `doctor --live` | ✅ | `src/core/jobs.ts`、`src/daemon.ts`、`src/server/`、`src/doctor.ts`、`GET /api/jobs` |
-| 2 | 备份恢复闭环（CLI + 校验 + 状态展示） | ✅（状态页备份卡片未做） | `src/core/backup.ts`、`src/restore.ts`、`npm run db:restore`、`doctor --live` |
+| 2 | 备份恢复闭环（CLI + 校验 + 状态展示） | ✅（状态页备份卡片已于 2026-11-04 补，`a723b3c`） | `src/core/backup.ts`、`src/restore.ts`、`npm run db:restore`、`doctor --live`、状态页「备份」卡片 |
 | 3 | 修掉补班重复推送 + 写路径幂等键 | ✅ | holiday/weather 单一来源；`expenses.client_token` / `schedules.client_token` + `request_id` |
 | 4 | 部署安全基线：`REQUIRE_AUTH` / Host-Origin / `umask(0o077)` / `daemon.lock` | ✅ | `src/core/security.ts`、`src/core/lock.ts`、`src/config.ts` |
 | 5 | 迁移前自动备份 + 迁移事务化 + 索引失败拒绝启动 | ✅ | `src/core/database.ts`（schema v4） |
@@ -29,7 +29,7 @@ CI 在 Node 22.16.0 / 22 / 24 三档矩阵全绿（`.github/workflows/ci.yml`）
 
 阶段一遗留（已知、不影响使用，细节见 README「已知取舍」#19–#23）：
 
-- 状态页暂无「备份」卡片（`doctor --live` 已覆盖备份新鲜度与命名异常）
+- ~~状态页暂无「备份」卡片~~ 已于 2026-11-04 补齐（`a723b3c`，只读旁车、零开库）
 - 启动补发只补**最近一次**，且只支持日与月为 `*` 的 cron（分钟/小时/星期支持单值、列表、范围与步长，如 `0 7 * * 1-5` 可补；`0 9 1 * *` 这类按日/月的不补）
 - `job_runs` 只保留 30 天、无耗时趋势（`/metrics`、`/readyz`、日志轮转已在阶段二补齐）
 - `VACUUM INTO` 仍在主进程事件循环上同步执行（库大时会短暂阻塞 HTTP/MCP）
@@ -58,7 +58,7 @@ CI 在 Node 22.16.0 / 22 / 24 三档矩阵全绿（`.github/workflows/ci.yml`）
 ~~5. **预算看板/趋势/引导 + 可执行月报 + 周日周报** ✅（2026-10-20，`2b8349e`）：状态页预算卡片（`/api/budget`，进度条 + 未设/超支/花速过快/正常四类可执行建议）、周报 job `bookkeeping.weekly_report`（周日 20:00，分类 top5/最大单笔/环比/预算剩余）；月报已有预算对照行。趋势图未做（需要历史曲线再引入）。~~（2026-11-04 裁剪，见下）
 6. **分类字典/别名、CSV 公式注入修复、明细分页** ✅（2026-10-20，`88ed2b7`）：`expense categories|category_alias`、`expense add/update` 别名归一（大小写/空白折叠，不改历史）、`expenseCsv` 文本列防公式注入、`expense list` 与 `/api/expenses|deliveries` 支持 `offset` + 看板「加载更多」（OFFSET 游标，翻页期间数据变化可能重复/漏行，数据量大再换 keyset）。
 7. **可观测性** ✅（2026-10-20，`ecd18b3` + `589a87d`）：`/metrics` + `/readyz`（鉴权/限流计数器、投递状态、outbox 排队、job 最近成功、备份年龄、DB/WAL、QWeather 用量）；`notify test/history/retry`（历史分页、失败投递手动重试）；日志本地时间戳 + `maintenance.log_rotate`（每日 04:55 copytruncate，`LOG_DIR`/`LOG_MAX_MB`/`LOG_KEEP`）。
-8. **迁移结构指纹 + 审计日志** ✅（2026-10-20，`7161c01`，schema v5）：`meta.schema_fingerprint` 启动对账（漂移 warn）+ `npm run db:fingerprint` CLI + doctor 检查；新增 `audit_log` 表与 `/api/audit`（master 全量、Profile 仅自己），`/api/quick/*` 写入后记审计；迁移纯附加式、单事务、升级前自动 `pre-v4` 快照。仍待办：audit 保留策略（目前只增不清）。
+8. **迁移结构指纹 + 审计日志** ✅（2026-10-20，`7161c01`，schema v5）：`meta.schema_fingerprint` 启动对账（漂移 warn）+ `npm run db:fingerprint` CLI + doctor 检查；新增 `audit_log` 表与 `/api/audit`（master 全量、Profile 仅自己），`/api/quick/*` 写入后记审计；迁移纯附加式、单事务、升级前自动 `pre-v4` 快照。审计保留策略已于 2026-11-04 接入（`retention` 每日 04:50，180 天）；写入方随 `/api/quick/*` 于 2026-11-04 移除，读取接口 `/api/audit` 与 `src/core/audit.ts` 于 2026-11-19 作为死代码删除（表与存量行保留）。
 
 ## 2026-11-04 使用体验裁剪 —— ✅
 
@@ -86,6 +86,23 @@ CI 在 Node 22.16.0 / 22 / 24 三档矩阵全绿（`.github/workflows/ci.yml`）
 | 收尾 2 条过期一次性待办（bestie「交话费」「取消酒店订单」，经 `schedule complete` 置 done） | 数据 |
 | biome 安全自动修复（浏览器脚本的箭头函数/模板字符串），warning 80→15、0 error、测试全绿 | `src/server/assets/*.js` |
 | 2026-11-04 的 4 个提交与本次维护一并推送 `origin/main`（此前 CI 只覆盖到 `d51e42d`） | `origin/main` |
+
+## 2026-11-19～21 收口（P0/P1）—— ✅
+
+> 依据：2026-11-19 项目体检（daemon 连续运行 5.8 天、近 7 天 job 全 ok、`doctor --live` 18 项
+> 0 fail 2 warn、测试全绿）与 2026-11-04 的裁剪原则「新增前先确认真有人用」。
+> 本轮只收口、不加功能；周期账（`bill`）仍 0 使用、`audit_log` 仍无写入方，它们的去留留在下一轮决策。
+> 2026-11-20 主实例迁到 VPS（只绑回环），本轮的部署/验证都已在新实例上复核。
+
+| 改动 | 落点 |
+|---|---|
+| **一次性待办过期自动作废**：过了当天仍未处理、且已无待发提醒的一次性待办置 `cancelled`（软删，`list {status:"cancelled"}` 可查，改日期 + 置 active 可复活），不再留「active 但永不提醒」的死行；有 pending（snooze/延后）、截止型、非 todo、农历一次性不碰 | `src/modules/schedule/fire.ts`（`expireStaleOnceTodos`）、`tests/schedule-once-stale.test.ts` |
+| **删除审计死代码**：`src/core/audit.ts`（`recordAudit`/`listAudit`/`auditTokenUsed`）与 `GET /api/audit` 一并移除，`tests/audit.test.ts` 收敛为只验证 v4→v5 迁移契约的 `tests/audit-schema.test.ts`；表、存量行与保留策略保留 | `src/core/audit.ts`（删）、`src/server/status.ts`、`tests/audit-schema.test.ts` |
+| **文档纠偏**：状态页备份卡片（已做）、audit 保留策略（已做）、通知形态（已改为 1–4 行纯文本）、`/api/audit` 移除 | `README.md`、`AGENTS.md`、本文件、`docs/remote-access.md` |
+| **首个版本 tag `v2.0.0`**（此前无任何 tag，「当前版本」只能靠 README 自述） | git tag |
+| **技能安装副本去分叉**：通用内容回灌 `skill/SKILL.md`；站点/个人差异拆到 gitignore 的 `skill/overlays/<profile>.md`（含推送目标、个人记账约定等不进公开仓库）；新增 `npm run skill:check`（漂移检测）与 `skill:sync`（重建安装副本） | `skill/SKILL.md`、`skill/overlays/`、`scripts/skill-sync.mjs`、`package.json` |
+| **公网入口退役**：2026-11-19 实测 Mac+Lucky 时代的公网入口全路径返回 Lucky 404（LAN 直连 200）；2026-11-20 主实例迁到 VPS 且只绑 `127.0.0.1`，该入口不再适用，`docs/remote-access.md` 标记为**历史方案/备选** | `docs/remote-access.md`、`README.md` |
+| **部署迁移复核**：VPS 上 `npm run build`、重启 `life-assistant.service`、`/healthz` 与 `doctor --live` 复验；库内已无过期一次性待办（新逻辑上线后自动收尾） | VPS 部署（不入库） |
 
 ## 阶段三：新领域 —— 🔲 未开始（6–12 周）
 

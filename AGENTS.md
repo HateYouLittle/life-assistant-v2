@@ -34,7 +34,7 @@ CI（`.github/workflows/ci.yml`）在 Node 22.16.0、22 与 24 上按此顺序�
 
 ## 架构
 
-- `src/core/` 是框架层：database/fingerprint/audit/registry/action-tool/jobs/lock/security/auth/http/
+- `src/core/` 是框架层：database/fingerprint/registry/action-tool/jobs/lock/security/auth/http/
   logger/logrotate/settings/notify/notify-prefs/channels/render/qweather/qweather-jwt/holiday/recurrence/
   retention/backup/ratelimit/metrics。`src/modules/`
   （weather/holiday/schedule/bookkeeping/bills/notify/maintenance）通过 `src/modules/index.ts` 的
@@ -88,13 +88,15 @@ CI（`.github/workflows/ci.yml`）在 Node 22.16.0、22 与 24 上按此顺序�
   也是打开时幂等重建并 DROP 掉旧的全局索引 `idx_ledgers_active_name`，不提升版本号。
   v4 新增 `job_runs` 表与 `expenses.client_token` / `schedules.client_token`（写路径幂等键，
   分范围部分唯一索引 `idx_expenses_client_token` / `idx_schedules_client_token`，NULL 不参与约束）。
-  v5 新增 `audit_log` 表（写接口审计，`/api/audit` 按身份过滤）与 `meta.schema_fingerprint`
+  v5 新增 `audit_log` 表（历史写接口审计；写入方与 `/api/audit` 均已移除）与 `meta.schema_fingerprint`
   （结构指纹：`db:fingerprint` CLI/doctor 可查；启动时对比并更新，漂移会 warn）。
   v6 新增 `recurring_bills` 周期账模板表（到期提醒复用一条 `schedules` 循环待办，
   `bill pay` 一步完成并入账、按同一期幂等；删日程时 `schedule_id` 置 NULL、模板保留；
   `bill` 尚未迁 `defineActionTool`，只复用 `findUnknownField` + 共享文案）。
-  注意 `audit_log` **当前没有写入方**（原 `/api/quick/*` 与 `/a/*` 签名链接已于 2026-11-04 移除，
-  历史行保留）；写类工具用 `client_token` 幂等，不要指望审计表留痕。
+  注意 `audit_log` **既没有写入方也没有读取接口**：原 `/api/quick/*` 与 `/a/*` 签名链接于 2026-11-04
+  移除，`src/core/audit.ts`（recordAudit/listAudit）与 `GET /api/audit` 于 2026-11-19 删除；
+  表与存量行按附加式迁移保留，保留策略仍按 180 天清旧行。写类工具用 `client_token` 幂等，
+  不要指望审计表留痕。**别再给这张表接新写入方**——个人规模下用不上，历史上已经加过又删了。
   迁移整体包在单个事务里（失败整笔回滚）；升级前若 `openDatabase` 传了 `backupDir` 会先
   `VACUUM INTO` 一份 `life-assistant-pre-v<旧版本>-<时间戳>.db`，备份失败拒绝启动。
   活动账本名唯一索引建不出来现在**拒绝启动**（旧实现只告警；缺索引会让同名账本串范围）。
@@ -132,6 +134,13 @@ CI（`.github/workflows/ci.yml`）在 Node 22.16.0、22 与 24 上按此顺序�
   命令只对 error 级诊断失败（未启用 `--error-on-warnings`，warn 级不会让命令失败）。
 - 工具输出与 `SKILL.md` 用中文（输出键如 `标题`/`类型`/`状态`）。新增工具输出保持中文，
   并与既有形状一致。
+- **技能是「base + 本机 overlay」两层**：`skill/SKILL.md` 是进公开仓库的通用权威源；
+  本机专属内容（推送目标 ID、真实域名、个人记账约定、部署事实）放仓库外的
+  `~/.hermes/skill-overlays/<profile>.md`。安装副本一律由 `npm run skill:sync`
+  （`scripts/skill-sync.mjs`）生成，`npm run skill:check` 检测漂移；**不要手改安装副本**
+  （历史上手改导致 base 与两份副本三方分叉，2026-11-15/11-18 实际发生）。
+  `skill:check` 不进 CI：干净环境没有 Hermes home，会安静跳过；本机收尾前跑一次。
+  Hermes 迁移残留的 `profiles/*.migrated-*` 会被同步脚本跳过（是备份，不是活跃 profile）。
 - 提交信息：conventional 前缀（`feat:`、`fix:`、`docs:`、`chore:`）+ 中文描述。
 - `data*/` 被 gitignore（别提交真实数据库）；除 `.env.example` 外的 `.env*` 也被忽略。
 
@@ -245,9 +254,15 @@ CI（`.github/workflows/ci.yml`）在 Node 22.16.0、22 与 24 上按此顺序�
   `z.object(shape).passthrough()`。zod 默认 strip 会在校验阶段把多余键吃掉，白名单就成了死代码
   （2026-11-04 实测：MCP 与 invokeTool 两条路径都吃掉，只有直接调 handler 的测试能过）。
   改这两处注册逻辑时要连带跑 `tests/registry.test.ts` 的「invokeTool 的参数透传口径」。
+- **一次性待办过期收尾**（2026-11-19）：`expireStaleOnceTodos`（`src/modules/schedule/fire.ts`）
+  在每次 tick 里把「`kind=todo` + 公历 + 无循环 + 无 `escalation` + `start_date < 今天` + 已无 pending
+  发生」的日程置 `cancelled`（软删态，可改日期 + 置 active 复活）。**不要改成 `done`**：update 拒绝
+  「已完成的待办重新激活」，done 会让用户再也捡不回来。有 pending（snooze/延后）、截止型、
+  非 todo、农历一次性（`start_date` 为 NULL）一律不碰。
 - **`doctor --live` 的「过期一次性日程」检查**（N-1）：`recurrence_json IS NULL AND calendar='solar'
   AND start_date < 今天 AND status='active'` 的行报 warn（列 id/profile/title + 收尾指引），
-  用独立只读连接查（不升级 schema、不写库、不 fail）。
+  用独立只读连接查（不升级 schema、不写库、不 fail）。自动收尾只覆盖上面那类 todo，
+  这项检查留着兜底截止型/非 todo/农历一次性。
 - `npm run db:cleanup:preview` 是**零业务删除**预演（打开旧库时仍可能执行附加式 schema
   升级，因此不保证零写入）：occurrence 清理 job（每日 04:30）与保留策略
   （通知/已取消日程/审计日志，每日 04:50）会删掉哪些行——改清理规则前先用它。
