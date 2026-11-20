@@ -10,10 +10,10 @@
   "scripts": {
     "build": "tsc -p tsconfig.json && mkdir -p dist/server/assets && cp src/server/assets/*.js dist/server/assets/",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit && tsc -p src/server/assets/tsconfig.status.json",
-    "lint": "biome lint src tests",
-    "lint:fix": "biome lint --write src tests",
-    "format": "biome format --write src tests",
-    "format:check": "biome format src tests",
+    "lint": "biome lint src tests scripts",
+    "lint:fix": "biome lint --write src tests scripts",
+    "format": "biome format --write src tests scripts",
+    "format:check": "biome format src tests scripts",
     "test": "node --import tsx/esm --test \"tests/**/*.test.ts\"",
     "start": "node --env-file-if-exists=.env dist/daemon.js",
     "dev": "tsx --env-file-if-exists=.env src/daemon.ts",
@@ -26,7 +26,9 @@
     "db:cleanup:preview": "node --env-file-if-exists=.env dist/cleanup-preview.js",
     "dev:db:cleanup:preview": "tsx --env-file-if-exists=.env src/cleanup-preview.ts",
     "doctor": "node --env-file-if-exists=.env dist/doctor.js",
-    "dev:doctor": "tsx --env-file-if-exists=.env src/doctor.ts"
+    "dev:doctor": "tsx --env-file-if-exists=.env src/doctor.ts",
+    "skill:check": "node scripts/skill-sync.mjs --check",
+    "skill:sync": "node scripts/skill-sync.mjs"
   },
   "dependencies": {
     "@hono/node-server": "^2.0.12",
