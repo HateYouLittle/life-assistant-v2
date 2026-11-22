@@ -117,12 +117,12 @@ function parseSecrets(raw: string | undefined): Record<string, string> {
     if (!PROFILE_ID_RE.test(k)) {
       throw new Error(`PROFILE_ROUTE_SECRETS_JSON 的 profile 名不合法: ${k}`);
     }
-    if (typeof v !== "string" || v.length < 32) {
+    if (typeof v !== "string" || v.trim().length < 32) {
       throw new Error(
         `PROFILE_ROUTE_SECRETS_JSON[${k}] 的 secret 至少 32 字符（建议 openssl rand -hex 32）`,
       );
     }
-    out[k] = v;
+    out[k] = v.trim();
   }
   return out;
 }
@@ -420,15 +420,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ResolvedConfig
   const trustProxy = parseBooleanFlag(env.TRUST_PROXY, "TRUST_PROXY", false);
 
   const { host: qweatherHost, key: qweatherKey, auth: qweatherAuth } = resolveQweather(env);
-  // 注入给 qweather 客户端（模块级）：天气工具按旧签名只传 host+key，JWT 签名器走这里
-  setQweatherAuth(qweatherAuth ?? null);
-  if (qweatherAuth !== undefined) {
-    logger.info(
-      qweatherAuth.mode === "jwt"
-        ? "QWeather 认证方式：JWT（Ed25519）"
-        : "QWeather 认证方式：API KEY（未配置 JWT）",
-    );
-  }
 
   const dailyBriefCron = fiveFieldCron(
     "DAILY_BRIEF_CRON",
@@ -511,6 +502,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ResolvedConfig
   const logLevel = z.enum(["debug", "info", "warn", "error"]).safeParse(logLevelRaw);
   if (!logLevel.success) throw new Error(`LOG_LEVEL 不合法: ${logLevelRaw}`);
 
+  const profileRouteSecrets = parseSecrets(env.PROFILE_ROUTE_SECRETS_JSON);
+  // 所有配置项校验通过后才写入模块级状态，避免失败的 loadConfig() 污染全局 QWeather 认证
+  setQweatherAuth(qweatherAuth ?? null);
+  if (qweatherAuth !== undefined) {
+    logger.info(
+      qweatherAuth.mode === "jwt"
+        ? "QWeather 认证方式：JWT（Ed25519）"
+        : "QWeather 认证方式：API KEY（未配置 JWT）",
+    );
+  }
+
   return {
     dataDir,
     dbPath: join(dataDir, "life-assistant.db"),
@@ -529,7 +531,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ResolvedConfig
     qweatherKey,
     qweatherAuth,
     defaultCity: env.DEFAULT_CITY?.trim() || "北京",
-    profileRouteSecrets: parseSecrets(env.PROFILE_ROUTE_SECRETS_JSON),
+    profileRouteSecrets,
     deploymentProfile,
     dailyBriefCron,
     alertWatchCron,

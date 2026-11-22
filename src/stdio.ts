@@ -1,5 +1,5 @@
 import { createInterface } from "node:readline";
-import { loadConfig, parseProfileId } from "./config.js";
+import { loadConfig, parseProfileId, urlHost } from "./config.js";
 import { logger } from "./core/logger.js";
 import { isWildcardBindHost } from "./core/security.js";
 
@@ -13,13 +13,13 @@ const profile = parseProfileId(process.env.HERMES_PROFILE);
 /**
  * 默认地址跟随 `HOST`：`HOST` 绑的是局域网 IP 时，127.0.0.1 根本没有监听，
  * 写死回环会让每个请求都报「daemon 不可达」。通配绑定（0.0.0.0/::）与回环本身仍用 127.0.0.1。
- * 与 `doctor` 的 liveBaseUrl 同一口径。
+ * 与 `doctor` 的 liveBaseUrl 同一口径（使用 urlHost 为 IPv6 补方括号）。
  */
 const defaultDaemonHost = isWildcardBindHost(config.host) ? "127.0.0.1" : config.host;
 // 去掉尾斜杠：MCP_DAEMON_URL 写成 `http://127.0.0.1:3080/` 会拼出 `//mcp`，
 // 而 daemon 只认 /mcp → 每个请求 404，报错却指向「daemon 不可达」。
 const daemonUrl = (
-  process.env.MCP_DAEMON_URL ?? `http://${defaultDaemonHost}:${config.port}`
+  process.env.MCP_DAEMON_URL ?? `http://${urlHost(defaultDaemonHost)}:${config.port}`
 ).replace(/\/+$/, "");
 const endpoint = `${daemonUrl}/mcp`;
 /** daemon 启用 WEB_API_TOKEN 时（绑定非回环地址必填），壳必须带同一个 token */
@@ -79,12 +79,13 @@ async function reinitSession(): Promise<boolean> {
     if (res.body !== null) res.body.cancel().catch(() => {});
     if (!res.ok || sid === null || sid === "") return false;
     sessionId = sid;
-    await fetch(endpoint, {
+    const initNotifyRes = await fetch(endpoint, {
       method: "POST",
       headers: { ...requestHeaders(), "mcp-session-id": sid },
       body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
       signal: AbortSignal.timeout(10_000),
     }).catch(() => undefined);
+    initNotifyRes?.body?.cancel().catch(() => {});
     logger.warn(`daemon 会话失效，已重新初始化: ${sid}`);
     return true;
   } catch (e) {
@@ -141,8 +142,12 @@ async function send(raw: string): Promise<void> {
     }
     const headerSession = response.headers.get("mcp-session-id");
     if (headerSession !== null) sessionId = headerSession;
-    if (response.status === 202) return;
+    if (response.status === 202) {
+      response.body?.cancel().catch(() => {});
+      return;
+    }
     if (!response.ok) {
+      response.body?.cancel().catch(() => {});
       throw new Error(`daemon 返回 HTTP ${response.status}`);
     }
     const contentType = response.headers.get("content-type") ?? "";

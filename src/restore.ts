@@ -1,4 +1,12 @@
-import { chmodSync, copyFileSync, existsSync, mkdirSync, rmSync, statSync } from "node:fs";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  renameSync,
+  rmSync,
+  statSync,
+} from "node:fs";
 import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { DateTime } from "luxon";
@@ -172,6 +180,24 @@ export function runRestore(config: ResolvedConfig, opts: RestoreOptions = {}): R
     return { target, schemaVersion, preRestoreBackup: null, dryRun: true };
   }
 
+  // 3.5 检查目标与主库是否为同一文件（dev + ino 相等时禁止自拷贝覆盖），
+  //     并提前确认 dataDir / backupDir 是目录（避免拿到锁后才发现路径是文件）
+  const targetStat = statSync(target);
+  const currentStat = statSync(config.dbPath, { throwIfNoEntry: false });
+  if (
+    currentStat !== undefined &&
+    currentStat.dev === targetStat.dev &&
+    currentStat.ino === targetStat.ino
+  ) {
+    throw new Error(`备份文件与当前数据库是同一个文件，拒绝自我覆盖: ${target}`);
+  }
+  for (const dir of [config.dataDir, config.backupDir]) {
+    const stat = statSync(dir, { throwIfNoEntry: false });
+    if (stat !== undefined && !stat.isDirectory()) {
+      throw new Error(`数据目录不是目录: ${dir}（检查 DATA_DIR / --data-dir 是否指错）`);
+    }
+  }
+
   // 4. 真正恢复时 daemon 必须停服：运行中替换主库会丢 WAL 写入、并让在跑进程写旧 inode。
   //    锁文件存在但内容损坏/不可读时**无法确认** daemon 是否在跑，必须拒绝（不能当成
   //    「没有实例」放行 —— 那样会在活 daemon 上覆盖库并删 -wal，丢掉未合并写入）。
@@ -208,14 +234,6 @@ export function runRestore(config: ResolvedConfig, opts: RestoreOptions = {}): R
     // 6. 前置校验全部通过、确认要写盘：此刻才收紧已有数据目录/库/WAL/SHM/备份的权限。
     //    失败路径（--file 不存在、备份坏/版本过高、daemon 在跑、锁损坏、dry-run）不碰权限
     //    元数据 —— 这些是常见的误操作，不该顺带改动目录/文件 mode（R3-2）。
-    //    先确认两个「目录」路径确实是目录（或尚不存在）：`--data-dir` 手滑指向普通文件时，
-    //    hardenDataDir 的 chmod 会先把那个文件 600→700，再在 mkdir 时以 ENOTDIR 失败。
-    for (const dir of [config.dataDir, config.backupDir]) {
-      const stat = statSync(dir, { throwIfNoEntry: false });
-      if (stat !== undefined && !stat.isDirectory()) {
-        throw new Error(`数据目录不是目录: ${dir}（检查 DATA_DIR / --data-dir 是否指错）`);
-      }
-    }
     hardenDataDir(config.dataDir, config.dbPath, config.backupDir);
 
     // 7. 当前库留底：先 checkpoint 再复制主文件（WAL 里的写入才算完整现场）
@@ -231,13 +249,22 @@ export function runRestore(config: ResolvedConfig, opts: RestoreOptions = {}): R
       restoreFileMode(preRestoreBackup);
     }
 
-    // 8. 覆盖主库并清掉 WAL/SHM：旧 WAL 属于旧库，留着会让新库读到不属于它的页
-    copyFileSync(target, config.dbPath);
+    // 8. 原子替换主库并清掉 WAL/SHM：先复制到同目录 staging 文件，再 rename 覆盖，
+    //    避免 copyFileSync 中途失败/被打断留下半截主库。
+    const staging = `${config.dbPath}.restoring-${process.pid}`;
+    try {
+      copyFileSync(target, staging);
+      restoreFileMode(staging);
+      renameSync(staging, config.dbPath);
+    } catch (e) {
+      rmSync(staging, { force: true });
+      throw e;
+    }
     for (const suffix of ["-wal", "-shm"]) {
       rmSync(`${config.dbPath}${suffix}`, { force: true });
     }
 
-    // 9. 重新打开校验（quick_check + schema），失败就用留底回滚
+    // 9. 重新打开校验（quick_check + integrity_check + foreign_key_check + schema），失败就用留底回滚
     try {
       const restoredVersion = verifyDatabaseFile(config.dbPath, { thorough: true });
       if (restoredVersion !== schemaVersion) {
@@ -339,12 +366,16 @@ function main(): void {
   console.log("Life Assistant 数据库恢复\n");
   console.log(`数据目录：${config.dataDir}`);
   console.log(`备份文件：${result.target}（schema v${result.schemaVersion}）`);
-  console.log("校验通过：quick_check ok，schema 版本不高于程序支持版本");
+  console.log(
+    "校验通过：quick_check + integrity_check + foreign_key_check ok，schema 版本不高于程序支持版本",
+  );
   if (result.dryRun) {
     console.log("\n（--dry-run：以下操作不会真正执行）");
     console.log(`将把当前库留底到：${config.backupDir}/life-assistant-pre-restore-<时间戳>.db`);
     console.log(`将用备份覆盖：${config.dbPath}`);
-    console.log("将删除 -wal/-shm，并重新校验 quick_check + schema，最后把权限收紧到 600。");
+    console.log(
+      "将删除 -wal/-shm，并重新校验 quick_check + integrity_check + foreign_key_check + schema，最后把权限收紧到 600。",
+    );
     return;
   }
   if (result.preRestoreBackup !== null) {

@@ -1,10 +1,10 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { DateTime } from "luxon";
+import { now as localNow } from "../time.js";
+import type { JobRunOutcome } from "./job-runner.js";
+import { logger } from "./logger.js";
 import type { JobDef } from "./registry.js";
 import { errorMessage } from "./registry.js";
-import { logger } from "./logger.js";
-import type { JobRunOutcome } from "./job-runner.js";
-import { now as localNow } from "../time.js";
 
 /**
  * 定时任务运行记录与「停机补发」。
@@ -180,6 +180,18 @@ export const JOB_RUN_KEEP_DAYS = 30;
  * 删除超过保留期的运行记录。由 notify 的 retention job 顺带调用 ——
  * 单独再起一个 cron 只会多一个可能错过的触发点。
  */
+export function countPrunableJobRuns(
+  db: DatabaseSync,
+  now: number = Date.now(),
+  keepDays: number = JOB_RUN_KEEP_DAYS,
+): number {
+  const cutoff = new Date(now - keepDays * 24 * 3600 * 1000).toISOString();
+  const row = db.prepare("SELECT COUNT(*) AS n FROM job_runs WHERE started_at < ?").get(cutoff) as
+    | { n: number }
+    | undefined;
+  return row?.n ?? 0;
+}
+
 export function pruneJobRuns(
   db: DatabaseSync,
   now: number = Date.now(),

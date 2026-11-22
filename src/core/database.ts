@@ -92,6 +92,7 @@ CREATE TABLE IF NOT EXISTS expenses (
   client_token TEXT
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_expenses_ledger_date ON expenses(ledger_id, spent_on);
+CREATE INDEX IF NOT EXISTS idx_expenses_spent_on ON expenses(spent_on);
 CREATE INDEX IF NOT EXISTS idx_expenses_category ON expenses(ledger_id, category);
 
 -- 账本预算：category = '' 表示账本总额预算，否则为分类预算。每账本每月滚动（对照当月支出）。
@@ -546,7 +547,13 @@ export function withTransaction<T>(db: DatabaseSync, fn: () => T): T {
     db.exec("COMMIT");
     return result;
   } catch (e) {
-    db.exec("ROLLBACK");
+    if (db.isTransaction) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        /* ignore */
+      }
+    }
     throw e;
   }
 }
@@ -566,7 +573,13 @@ export function withReadTransaction<T>(db: DatabaseSync, fn: () => T): T {
     db.exec("COMMIT");
     return result;
   } catch (e) {
-    db.exec("ROLLBACK");
+    if (db.isTransaction) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        /* ignore */
+      }
+    }
     throw e;
   }
 }

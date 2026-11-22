@@ -565,4 +565,61 @@ describe("daemon 单实例锁", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("pid 被复用接管时输出 PID 复用告警（而不是「已不存在」）", async () => {
+    const { logger } = await import("../src/core/logger.js");
+    const dir = tempDir();
+    const reader = fixedStartTime("2026-10-28T01:00:00.000Z");
+    const warnings: string[] = [];
+    const originalWarn = logger.warn;
+    logger.warn = (msg: string) => {
+      warnings.push(msg);
+    };
+    try {
+      writeFileSync(
+        daemonLockPath(dir),
+        JSON.stringify({
+          pid: process.pid,
+          startedAt: "2026-01-01T00:00:00.000Z",
+          processStart: "2020-01-01T00:00:00.000Z",
+          processStartSource: "ps",
+          token: "stale-token",
+          hostname: "old-host",
+        }),
+      );
+      const lock = acquireDaemonLock(dir, { readProcessStartTime: reader });
+      lock.release();
+      assert.ok(
+        warnings.some((w) => w.includes("pid 被复用") || w.includes("接管 daemon 锁")),
+        `应告警 PID 复用，实际告警：${JSON.stringify(warnings)}`,
+      );
+      assert.ok(
+        !warnings.some((w) => w.includes("已不存在")),
+        `不应误报为「已不存在」，实际告警：${JSON.stringify(warnings)}`,
+      );
+    } finally {
+      logger.warn = originalWarn;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("Linux 进程启动时间使用 boot:<boot_id>:<ticks> 格式；release 要求 token 严格匹配（缺失 token 不删）", () => {
+    const dir = tempDir();
+    try {
+      if (process.platform === "linux") {
+        const reading = readProcessStartTime(process.pid);
+        assert.equal(reading.source, "proc");
+        assert.match(reading.value ?? "", /^boot:[0-9a-f-]+:\d+$/);
+      }
+      const lock = acquireDaemonLock(dir);
+      const content = readLock(lock.path);
+      // 去掉 token（同 pid 但没有 token）→ release 不得删除
+      const { token: _removed, ...withoutToken } = content;
+      writeFileSync(lock.path, JSON.stringify(withoutToken));
+      lock.release();
+      assert.equal(existsSync(lock.path), true, "锁文件缺少 token 时也不得被误删");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

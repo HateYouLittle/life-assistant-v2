@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { describe, it } from "node:test";
-import { createHttpHandler } from "../src/daemon.js";
 import { createInFlightTracker } from "../src/core/inflight.js";
+import { createHttpHandler } from "../src/daemon.js";
 import { cleanupTestEnv, makeTestEnv, type TestEnv } from "./helpers.js";
 import "../src/modules/index.js";
 
@@ -77,6 +77,49 @@ describe("HTTP 在途追踪（P2-8）", () => {
       await new Promise((resolve) => setTimeout(resolve, 20));
       assert.equal(h.tracker.size, 0, "MCP 处理完成后必须释放追踪（SSE socket 不参与计数）");
     } finally {
+      await h.close();
+    }
+  });
+
+  it("GET /mcp standalone SSE 不占用 inFlight 追踪器（避免停机白等 8s）", async () => {
+    const h = await startHarness();
+    const ac = new AbortController();
+    try {
+      const init = await fetch(`http://127.0.0.1:${h.port}/mcp`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2024-11-05",
+            capabilities: {},
+            clientInfo: { name: "test", version: "1" },
+          },
+        }),
+      });
+      assert.equal(init.status, 200);
+      const sessionId = init.headers.get("mcp-session-id") ?? "";
+      assert.notEqual(sessionId, "");
+      await init.text();
+
+      // 发起 GET /mcp 打开 standalone SSE 流（流保持 pending）
+      const sseRes = await fetch(`http://127.0.0.1:${h.port}/mcp`, {
+        method: "GET",
+        headers: {
+          Accept: "text/event-stream",
+          "mcp-session-id": sessionId,
+        },
+        signal: ac.signal,
+      });
+      assert.equal(sseRes.status, 200);
+      assert.equal(h.tracker.size, 0, "GET /mcp SSE 长连接不得计入 inFlight");
+    } finally {
+      ac.abort();
       await h.close();
     }
   });

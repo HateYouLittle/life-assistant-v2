@@ -95,8 +95,9 @@ function normalizeStartTime(raw: string): string | undefined {
 }
 
 /**
- * Linux：`/proc/<pid>/stat` 第 22 字段 starttime（自开机起的 clock tick，通常 HZ=100）
- * 加上 `/proc/stat` 的 btime，换算成 ISO 瞬间。两次读用同一套换算，因此逐字可比。
+ * Linux：`/proc/<pid>/stat` 第 22 字段 starttime（自开机起的 clock tick，非负整数）
+ * 结合 `/proc/sys/kernel/random/boot_id`（每次重启唯一，不受 NTP 校时影响）。
+ * 两次读用同一套拼接格式，因此逐字可比。
  */
 function readProcStartTime(pid: number): string | undefined {
   try {
@@ -106,14 +107,10 @@ function readProcStartTime(pid: number): string | undefined {
     if (rparen < 0) return undefined;
     const fields = stat.slice(rparen + 2).split(" ");
     const startTicks = Number(fields[19]);
-    if (!Number.isFinite(startTicks) || startTicks < 0) return undefined;
-    const procStat = readFileSync("/proc/stat", "utf8");
-    const btimeLine = procStat.split("\n").find((line) => line.startsWith("btime "));
-    if (btimeLine === undefined) return undefined;
-    const btime = Number(btimeLine.slice("btime ".length).trim());
-    if (!Number.isFinite(btime)) return undefined;
-    const seconds = Math.round(btime + startTicks / 100);
-    return new Date(seconds * 1000).toISOString();
+    if (!Number.isInteger(startTicks) || startTicks < 0) return undefined;
+    const bootId = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+    if (bootId === "") return undefined;
+    return `boot:${bootId}:${Math.trunc(startTicks)}`;
   } catch {
     return undefined;
   }
@@ -517,8 +514,9 @@ function takeOverStaleLock(
     restoreMovedLockFile(stalePath, path);
     return { acquired: false };
   }
+  let assessment: HolderAssessment | undefined;
   if (moved !== undefined) {
-    const assessment = assessHolder(moved, readStart);
+    assessment = assessHolder(moved, readStart);
     if (assessment.alive) {
       // 移走的锁仍指向活着的持有者：放回原位，由调用方按「已有实例」报错
       restoreMovedLockFile(stalePath, path);
@@ -527,7 +525,7 @@ function takeOverStaleLock(
   }
   // 确认接管的就是失效锁：清理旧副本，把创建新锁的机会留给调用方（可能被第三者抢先）
   removeFileQuietly(stalePath, "清理旧锁副本");
-  return { acquired: true, moved };
+  return { acquired: true, moved, assessment };
 }
 
 /**
@@ -644,7 +642,7 @@ export function acquireDaemonLock(dataDir: string, options: DaemonLockOptions = 
 function releaseDaemonLock(path: string, token: string): void {
   const existing = readLockFile(path);
   if (existing === undefined) return;
-  if (existing.pid !== process.pid || (existing.token !== undefined && existing.token !== token)) {
+  if (existing.pid !== process.pid || existing.token !== token) {
     logger.debug(`锁文件不是当前进程持有的那一把（pid=${existing.pid}），跳过释放: ${path}`);
     return;
   }

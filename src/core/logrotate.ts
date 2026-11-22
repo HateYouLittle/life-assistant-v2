@@ -47,6 +47,8 @@ export interface RotateLogFileResult {
   rotatedTo?: string;
   /** 未轮转时的原因（文件不存在/未超阈值/复制或清空失败） */
   skipped?: string;
+  /** 超出阈值但因真实 IO 失败未能轮转（copyFileSync / truncateSync 异常） */
+  error?: string;
 }
 
 export interface RotateLogsOptions {
@@ -64,6 +66,8 @@ export interface RotateLogsResult {
   rotated: string[];
   /** 跳过原因；文件缺失也算「跳过」而不是失败 */
   skipped: { file: string; reason: string }[];
+  /** 超出阈值后实际发生 IO 失败的文件与原因（与良性 skipped 区分） */
+  errors: { file: string; reason: string }[];
   /**
    * 被清空的活动日志字节数合计。
    *
@@ -164,15 +168,18 @@ export function rotateLogFile(opts: RotateLogFileOptions): RotateLogFileResult {
     // COPYFILE_EXCL 确保同名时失败而不是覆盖掉上一份轮转日志
     copyFileSync(file, rotatedTo, fsConstants.COPYFILE_EXCL);
   } catch (e) {
-    return { rotated: false, skipped: `复制失败：${errorText(e)}` };
+    const reason = `复制失败：${errorText(e)}`;
+    return { rotated: false, skipped: reason, error: reason };
   }
   try {
     truncateSync(file, 0);
   } catch (e) {
     // 副本完整保留（唯一的一份现场），只是原文件没清空；下次触发会再试，不能删副本
+    const reason = `已复制到 ${rotatedTo} 但清空原文件失败：${errorText(e)}`;
     return {
       rotated: false,
-      skipped: `已复制到 ${rotatedTo} 但清空原文件失败：${errorText(e)}`,
+      skipped: reason,
+      error: reason,
     };
   }
 
@@ -183,7 +190,7 @@ export function rotateLogFile(opts: RotateLogFileOptions): RotateLogFileResult {
 /** 轮转一组日志文件（默认 daemon.err.log + daemon.log），任何一个失败都不影响其它 */
 export function rotateLogs(opts: RotateLogsOptions): RotateLogsResult {
   const files = opts.files ?? DEFAULT_LOG_FILES;
-  const result: RotateLogsResult = { rotated: [], skipped: [], freedBytes: 0 };
+  const result: RotateLogsResult = { rotated: [], skipped: [], errors: [], freedBytes: 0 };
   for (const name of files) {
     const file = join(opts.dir, name);
     let sizeBefore = 0;
@@ -201,8 +208,13 @@ export function rotateLogs(opts: RotateLogsOptions): RotateLogsResult {
     if (single.rotated) {
       result.rotated.push(file);
       result.freedBytes += sizeBefore;
-    } else if (single.skipped !== undefined) {
-      result.skipped.push({ file, reason: single.skipped });
+    } else {
+      if (single.skipped !== undefined) {
+        result.skipped.push({ file, reason: single.skipped });
+      }
+      if (single.error !== undefined) {
+        result.errors.push({ file, reason: single.error });
+      }
     }
   }
   return result;

@@ -134,6 +134,7 @@ describe("defineActionTool handler", () => {
       },
     });
     assert.equal(text(await t.handler({ action: "a" }, ctx)), "错误：need x");
+    assert.equal(text(await t.handler({ action: "a", x: null, y: "2" }, ctx)), "错误：need x");
     assert.equal(text(await t.handler({ action: "a", x: "  ", y: "" }, ctx)), "错误：need x");
     assert.equal(text(await t.handler({ action: "a", x: "1", y: " " }, ctx)), "错误：need y");
     assert.equal(text(await t.handler({ action: "a", x: "1", y: "2" }, ctx)), "a");

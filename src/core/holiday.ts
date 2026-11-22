@@ -1,8 +1,8 @@
 import type { DatabaseSync } from "node:sqlite";
 import { DateTime } from "luxon";
 import { TZ, todayIso } from "../time.js";
-import { fetchJson } from "./http.js";
 import { withTransaction } from "./database.js";
+import { fetchJson } from "./http.js";
 import { logger } from "./logger.js";
 
 export type DayType = "holiday" | "workday" | "weekend" | "weekday";
@@ -429,7 +429,10 @@ export function holidayPeriods(db: DatabaseSync): HolidayPeriodInfo[] {
         name = candidate;
       }
     }
-    const tokens = nameTokens(name);
+    const tokens = new Set<string>();
+    for (const candidate of group.names) {
+      for (const token of nameTokens(candidate)) tokens.add(token);
+    }
     const workdays = workdayRows
       .filter((row) => {
         // 只按名字匹配是不够的：两年的「国庆节」共享同一个名字，2027 年的调休日
@@ -502,13 +505,9 @@ export function nextHolidayPeriod(
   };
 }
 
-/** 已就绪（status = 'ready'）的假日数据年份，升序。 */
+/** 已就绪（status = 'ready'）的假日数据年份，升序（holidayYearsReady 的兼容别名）。 */
 export function readyHolidayYears(db: DatabaseSync): number[] {
-  return (
-    db.prepare("SELECT year FROM cn_holiday_years WHERE status = 'ready' ORDER BY year").all() as {
-      year: number;
-    }[]
-  ).map((r) => r.year);
+  return holidayYearsReady(db);
 }
 
 /** `year` 这一日历年内，从 `today`（含）起是否还有法定假日。 */

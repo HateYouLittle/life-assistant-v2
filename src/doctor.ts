@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { DateTime } from "luxon";
@@ -16,7 +16,7 @@ import { holidaySourceUrls, requiredYears } from "./core/holiday.js";
 import { fetchJson } from "./core/http.js";
 import { CATCHUP_POLICY, previousFireTime } from "./core/jobs.js";
 import { loadEd25519PrivateKey } from "./core/qweather-jwt.js";
-import { applySecureUmask } from "./core/security.js";
+import { applySecureUmask, isWildcardBindHost } from "./core/security.js";
 import { now, todayIso } from "./time.js";
 
 /**
@@ -148,18 +148,30 @@ function checkDatabase(config: ResolvedConfig): CheckResult[] {
 
 function checkAuth(config: ResolvedConfig): CheckResult {
   const name = "鉴权";
+  const profileCount = Object.keys(config.profileTokens).length;
   if (config.webApiToken === undefined) {
-    return isLoopbackHost(config.host)
-      ? ok(name, `未设 WEB_API_TOKEN（仅绑定 ${config.host}，本地零配置可用）`)
-      : fail(name, `绑定 ${config.host} 却没有 token`);
+    if (!isLoopbackHost(config.host)) {
+      return fail(name, `绑定 ${config.host} 却没有 token`);
+    }
+    if (profileCount > 0) {
+      return warn(
+        name,
+        `仅配置了 PROFILE_TOKENS_JSON（${profileCount} 个 Profile，未设 WEB_API_TOKEN）：/mcp 与个人 API 可用，看板 master/运维 /metrics 无凭据`,
+      );
+    }
+    return ok(name, `未设 WEB_API_TOKEN（仅绑定 ${config.host}，本地零配置可用）`);
   }
   const length = config.webApiToken.length;
+  const profileHint = profileCount > 0 ? `，另有 ${profileCount} 个 Profile token` : "";
   if (length < MIN_TOKEN_LENGTH) {
     return isLoopbackHost(config.host)
-      ? warn(name, `token 只有 ${length} 字符（建议 ≥${MIN_TOKEN_LENGTH}）；当前只绑回环，风险有限`)
+      ? warn(
+          name,
+          `token 只有 ${length} 字符（建议 ≥${MIN_TOKEN_LENGTH}）；当前只绑回环，风险有限${profileHint}`,
+        )
       : fail(name, `token 只有 ${length} 字符，绑定了非回环地址`);
   }
-  return ok(name, `token ${length} 字符，绑定 ${config.host}`);
+  return ok(name, `token ${length} 字符，绑定 ${config.host}${profileHint}`);
 }
 
 function checkQweather(config: ResolvedConfig, env: NodeJS.ProcessEnv): CheckResult {
@@ -206,20 +218,18 @@ function checkBackups(config: ResolvedConfig): CheckResult {
       `还没有备份目录（${config.backupDir}）：daemon 的每日备份 job（BACKUP_CRON=${config.backupCron}）首次成功后才会创建；daemon 长期不运行时请改用外部 timer`,
     );
   }
-  const files = readdirSync(config.backupDir).filter((f) => f.endsWith(".db"));
-  if (files.length === 0) {
-    return warn(name, "备份目录是空的：检查 daemon 是否在运行、BACKUP_CRON 是否已到点");
+  const status = backupStatus(config, Date.now());
+  const canonical = status.files.filter((f) => f.canonical);
+  if (status.latest === null || status.ageHours === null) {
+    return warn(name, "备份目录里没有规范备份：检查 daemon 是否在运行、BACKUP_CRON 是否已到点");
   }
-  const newest = files
-    .map((f) => statSync(join(config.backupDir, f)).mtimeMs)
-    .reduce((a, b) => Math.max(a, b), 0);
-  const days = (Date.now() - newest) / (24 * 3600 * 1000);
+  const days = status.ageHours / 24;
   return days > 7
     ? warn(
         name,
         `最近一份备份在 ${days.toFixed(1)} 天前：检查 daemon 是否在运行、BACKUP_CRON=${config.backupCron}，日志搜「每日备份」`,
       )
-    : ok(name, `${files.length} 份，最近一份在 ${days.toFixed(2)} 天前`);
+    : ok(name, `${canonical.length} 份规范备份，最近一份在 ${days.toFixed(2)} 天前`);
 }
 
 // ── --live：检查运行中的 daemon ────────────────────────────────────────────
@@ -265,16 +275,6 @@ async function fetchLiveJson<T>(url: string, token: string | undefined): Promise
     );
   }
   return (await response.json()) as T;
-}
-
-/**
- * 通配绑定（0.0.0.0 / ::）不是可连接的地址：自检连本机回环即可。
- * 直接用 0.0.0.0 拼 URL 会连不上（Host 守卫也不放行 0.0.0.0），
- * 于是在「为局域网/反代绑定 0.0.0.0」的部署下 doctor --live 会假报 daemon 不可达。
- */
-function isWildcardBindHost(host: string): boolean {
-  const h = host.replace(/^\[/, "").replace(/\]$/, "");
-  return h === "0.0.0.0" || h === "::" || h === "::0" || /^0(:0){7}$/.test(h);
 }
 
 function liveBaseUrl(config: ResolvedConfig): string {
@@ -377,8 +377,6 @@ function checkLiveBackup(config: ResolvedConfig): CheckResult[] {
   // 时才发现用不了（P1-4）。旁车可能来自复制/篡改/磁盘坏块，只有开库才是最终事实 ——
   // 这是手动 --live 检查，做一次 quick_check 值得。
   const status = backupStatus(config, Date.now(), { deep: true });
-  // 零开库口径：只为在「旁车说好、实际库坏了」时给出可操作的提示（复制/篡改/坏块的典型特征）
-  const bySidecar = backupStatus(config, Date.now(), { sidecar: true });
   const results: CheckResult[] = [];
   const canonical = status.files.filter((file) => file.canonical);
   if (status.latest === null) {
@@ -392,6 +390,8 @@ function checkLiveBackup(config: ResolvedConfig): CheckResult[] {
     const age = status.ageHours ?? 0;
     const detail = `${canonical.length} 份规范备份，最新 ${status.latest.name}（${hoursText(age)}前，${bytesText(status.latest.sizeBytes)}）`;
     if (status.latestVerified === false) {
+      // 零开库口径：只在「实际开库失败」时再读旁车，确认是不是「旁车说好、实际库坏了」（复制/篡改/坏块）
+      const bySidecar = backupStatus(config, Date.now(), { sidecar: true });
       const sidecarHint =
         bySidecar.latestVerified === true
           ? "；旁车 .verified 仍声称已校验通过（旁车被复制/伪造或磁盘坏块），本次以开库结果为准"
@@ -403,7 +403,7 @@ function checkLiveBackup(config: ResolvedConfig): CheckResult[] {
             "检查磁盘与备份日志。可用 `npm run db:restore -- --latest`（会自动跳过坏文件，回退到上一份可用备份）",
         ),
       );
-    } else if (age > BACKUP_STALE_HOURS * 7) {
+    } else if (age > 7 * 24) {
       results.push(fail(name, `${detail}：超过一周没有新备份，daemon 很可能没在运行`));
     } else if (age > BACKUP_STALE_HOURS) {
       results.push(
@@ -585,6 +585,7 @@ async function checkNetwork(config: ResolvedConfig): Promise<CheckResult[]> {
         signal: AbortSignal.timeout(8000),
         redirect: "manual",
       });
+      response.body?.cancel().catch(() => {});
       results.push(
         response.status < 500
           ? ok("网络：QWeather", `可达（HTTP ${response.status}，未做鉴权请求）`)

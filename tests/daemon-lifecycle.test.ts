@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { describe, it } from "node:test";
-import { startDaemon } from "../src/daemon.js";
 import { resetRuntimeForTests } from "../src/core/registry.js";
+import { startDaemon } from "../src/daemon.js";
 import { cleanupTestEnv, makeTestEnv } from "./helpers.js";
 
 /**
@@ -45,6 +45,36 @@ describe("daemon 生命周期", () => {
       assert.equal(process.listenerCount("SIGTERM"), sigtermBefore, "同上");
     } finally {
       blocker.close();
+      resetRuntimeForTests();
+      cleanupTestEnv(env);
+    }
+  });
+
+  it("重复调用 stop() 共享同一个 Promise，并发调用方都会等待完整停机", async () => {
+    const env = makeTestEnv();
+    // 复用临时目录但让 startDaemon 自己打开库和 initRuntime
+    env.db.close();
+    resetRuntimeForTests();
+    const probe = createServer(() => {});
+    await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", () => resolve()));
+    const freePort = (probe.address() as AddressInfo).port;
+    await new Promise<void>((resolve) => probe.close(() => resolve()));
+    const sigintBefore = process.listenerCount("SIGINT");
+    const sigtermBefore = process.listenerCount("SIGTERM");
+    try {
+      const handle = await startDaemon({
+        DATA_DIR: env.dir,
+        PORT: String(freePort),
+        HOST: "127.0.0.1",
+        LOG_LEVEL: "error",
+      });
+      const p1 = handle.stop();
+      const p2 = handle.stop();
+      assert.equal(p1, p2, "重复 stop() 必须返回同一个 stopPromise");
+      await Promise.all([p1, p2]);
+      assert.equal(process.listenerCount("SIGINT"), sigintBefore);
+      assert.equal(process.listenerCount("SIGTERM"), sigtermBefore);
+    } finally {
       resetRuntimeForTests();
       cleanupTestEnv(env);
     }

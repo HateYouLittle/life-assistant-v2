@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { loadConfig } from "./config.js";
 import { openDatabase } from "./core/database.js";
+import { countPrunableJobRuns, JOB_RUN_KEEP_DAYS } from "./core/jobs.js";
 import {
   AUDIT_RETENTION_DAYS,
   CANCELLED_SCHEDULE_RETENTION_DAYS,
@@ -11,8 +12,8 @@ import { applyCliSecurityBaseline } from "./core/security.js";
 import { OCCURRENCE_CLEANUP_DAYS, previewOccurrenceCleanup } from "./modules/schedule/service.js";
 
 /**
- * 清理预演（零删除）：occurrence 与保留策略（通知/投递/已取消日程）都会删什么。
- * 判定与每日 job 共用同一份谓词（schedule/service.ts 与 core/retention.ts），
+ * 清理预演（零删除）：occurrence 与保留策略（通知/投递/已取消日程/任务运行记录）都会删什么。
+ * 判定与每日 job 共用同一份谓词（schedule/service.ts、core/retention.ts 与 core/jobs.ts），
  * 因此这里的结论与 job 实际行为一致。
  * 注意「零删除」不等于「零写入」：库经 openDatabase 打开，老库会被附加式升级 schema
  * （与 daemon 启动同一路径），需要数据目录可写。
@@ -43,13 +44,15 @@ function main(): void {
     if (preview.deletable === 0) console.log("当前没有可清理的历史行。");
 
     const retention = retentionPreview(db);
+    const prunableJobRuns = countPrunableJobRuns(db);
     console.log("");
     console.log(
-      `保留策略（通知 ${NOTIFICATION_RETENTION_DAYS} 天 / 已取消日程 ${CANCELLED_SCHEDULE_RETENTION_DAYS} 天 / 审计 ${AUDIT_RETENTION_DAYS} 天）：`,
+      `保留策略（通知 ${NOTIFICATION_RETENTION_DAYS} 天 / 已取消日程 ${CANCELLED_SCHEDULE_RETENTION_DAYS} 天 / 审计 ${AUDIT_RETENTION_DAYS} 天 / 任务运行记录 ${JOB_RUN_KEEP_DAYS} 天）：`,
     );
     console.log(
       `将删除已读通知 ${retention.notifications} 条（其中投递记录 ${retention.deliveries} 条随外键级联）、` +
-        `已取消日程 ${retention.cancelledSchedules} 条、审计日志 ${retention.auditLog} 条`,
+        `已取消日程 ${retention.cancelledSchedules} 条、审计日志 ${retention.auditLog} 条、` +
+        `任务运行记录 ${prunableJobRuns} 条`,
     );
     console.log("未读通知与仍有待投递的通知不会删；使用 recurrence.count 的日程不删。");
   } finally {

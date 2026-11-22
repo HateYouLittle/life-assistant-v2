@@ -2,11 +2,12 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync,
   existsSync,
+  fstatSync,
   linkSync,
   mkdirSync,
   openSync,
-  readFileSync,
   readdirSync,
+  readFileSync,
   readSync,
   renameSync,
   type Stats,
@@ -356,7 +357,7 @@ function fileDigest(path: string): string {
   const CHUNK = 4096;
   const fd = openSync(path, "r");
   try {
-    const size = statSync(path).size;
+    const size = fstatSync(fd).size;
     const headLen = Math.min(CHUNK, size);
     const head = Buffer.alloc(headLen);
     if (headLen > 0) readSync(fd, head, 0, headLen, 0);
@@ -480,7 +481,7 @@ function prune(dir: string, keep: number, nowMs: number = Date.now()): void {
     const isTmp = VERIFIED_TMP_RE.test(name);
     const isOrphan =
       !isTmp &&
-      name.endsWith(VERIFIED_SUFFIX) &&
+      name.endsWith(`.db${VERIFIED_SUFFIX}`) &&
       !present.has(name.slice(0, -VERIFIED_SUFFIX.length));
     if (!isOrphan && !isTmp) continue;
     const path = join(dir, name);

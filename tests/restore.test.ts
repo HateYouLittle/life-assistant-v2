@@ -329,6 +329,11 @@ describe("db:restore", () => {
         /备份文件不存在/,
       );
       assert.equal(resolveRestoreTarget(env.config, {}), backupPath, "缺省取最新规范备份");
+      assert.throws(
+        () => runRestore(env.config, { file: env.config.dbPath }),
+        /同一个文件|自我覆盖/,
+        "禁止把当前主库当作备份文件覆盖自己",
+      );
     } finally {
       cleanupTestEnv(env);
     }

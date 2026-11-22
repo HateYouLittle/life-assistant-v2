@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { after, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 
 interface CapturedRequest {
   profile: string | undefined;
@@ -296,5 +296,30 @@ describe("stdio 兼容壳", () => {
         }
       },
     );
+  });
+
+  it("未设置 MCP_DAEMON_URL 且 HOST=::1 时用 urlHost 拼出合法 IPv6 URL（[::1]）", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "stdio-ipv6-"));
+    tempDirs.push(dataDir);
+    const shimPath = fileURLToPath(new URL("../src/stdio.ts", import.meta.url));
+    const child = spawn(process.execPath, ["--import", "tsx", shimPath], {
+      env: {
+        ...process.env,
+        DATA_DIR: dataDir,
+        HERMES_PROFILE: "default",
+        HOST: "::1",
+        PORT: "9",
+        MCP_DAEMON_URL: undefined,
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    try {
+      const promise = waitForLine(child);
+      child.stdin?.write(`${JSON.stringify({ jsonrpc: "2.0", id: 11, method: "ping" })}\n`);
+      const response = JSON.parse(await promise) as { error?: { message?: string } };
+      assert.match(response.error?.message ?? "", /http:\/\/\[::1\]:9\/mcp/);
+    } finally {
+      child.kill();
+    }
   });
 });

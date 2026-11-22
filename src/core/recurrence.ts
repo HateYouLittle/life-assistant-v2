@@ -1,5 +1,5 @@
-import { DateTime } from "luxon";
 import { Lunar, LunarYear, Solar } from "lunar-javascript";
+import { DateTime } from "luxon";
 import { TZ } from "../time.js";
 
 /**
@@ -68,8 +68,8 @@ function* iterate(source: OccurrenceSource, afterDay: DateTime): Generator<DateT
     if (start > afterDay) yield start;
     return;
   }
-  // interval 缺省或非法时兜底为 1，避免推进日期死循环
-  const interval = typeof rec.interval === "number" && rec.interval >= 1 ? rec.interval : 1;
+  // interval 缺省或非法（非正整数）时兜底为 1，避免推进日期死循环或小数偏移
+  const interval = Number.isInteger(rec.interval) && rec.interval >= 1 ? rec.interval : 1;
   let steps = 0;
   const tick = (): void => {
     if (++steps > MAX_ITERATIONS) {
@@ -104,7 +104,9 @@ function* iterate(source: OccurrenceSource, afterDay: DateTime): Generator<DateT
       //      再兜底，否则非空但全越界的数组仍会挂起。
       const candidates = uniqSorted(rec.byweekday?.length ? rec.byweekday : [start.weekday - 1]);
       const days = candidates.length > 0 ? candidates : [start.weekday - 1];
-      for (let week = 0; ; week++) {
+      const gapWeeks = Math.floor(afterDay.diff(monday, "weeks").weeks);
+      const startWeek = Math.max(0, Math.floor(gapWeeks / interval));
+      for (let week = startWeek; ; week++) {
         tick();
         const weekStart = monday.plus({ weeks: week * interval });
         for (const dy of days) {
@@ -116,8 +118,11 @@ function* iterate(source: OccurrenceSource, afterDay: DateTime): Generator<DateT
     }
     case "monthly": {
       const day = start.day;
-      let year = start.year;
-      let month = start.month;
+      const monthGap = (afterDay.year - start.year) * 12 + (afterDay.month - start.month);
+      const skipped = Math.max(0, Math.floor(monthGap / interval));
+      const startIndex = start.year * 12 + (start.month - 1) + skipped * interval;
+      let year = Math.floor(startIndex / 12);
+      let month = (startIndex % 12) + 1;
       for (;;) {
         tick();
         const d = clampDay(year, month, day);
@@ -132,7 +137,9 @@ function* iterate(source: OccurrenceSource, afterDay: DateTime): Generator<DateT
       const day = start.day;
       // interval 必须参与推进：漏乘会让「每 2 年」变成每年都触发，
       // 而 describeRecurrence 仍显示「每 2 年」——回显与实际排期互相矛盾。
-      for (let year = start.year; ; year += interval) {
+      const yearGap = afterDay.year - start.year;
+      const skipped = Math.max(0, Math.floor(yearGap / interval));
+      for (let year = start.year + skipped * interval; ; year += interval) {
         tick();
         const d = clampDay(year, month, day);
         if (d >= start && d > afterDay) yield d;

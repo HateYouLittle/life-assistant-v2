@@ -111,7 +111,11 @@ export function defineActionTool<
     }
     for (const rule of spec.requires ?? []) {
       const value = args[rule.field];
-      if (value === undefined || (typeof value === "string" && value.trim() === "")) {
+      if (
+        value === undefined ||
+        value === null ||
+        (typeof value === "string" && value.trim() === "")
+      ) {
         return fail(rule.message);
       }
     }

@@ -51,6 +51,7 @@ export class FixedWindowLimiter {
     const at = this.now();
     const bucket = this.buckets.get(key);
     if (bucket === undefined || at - bucket.start >= this.windowMs) {
+      if (bucket !== undefined) this.buckets.delete(key);
       this.buckets.set(key, { start: at, count: 1 });
       // 惰性清理 + 硬上限：只在 key 数量膨胀时动一次，避免每个请求都全表扫
       if (this.buckets.size > this.maxBuckets) {
@@ -66,13 +67,15 @@ export class FixedWindowLimiter {
     return { allowed: false, retryAfterMs: this.windowMs - (at - bucket.start) };
   }
 
-  /** 按窗口起点升序淘汰最旧的一批（同起点按插入顺序，刚插入的桶不会被误伤） */
+  /** 按插入顺序 O(count) 淘汰最旧的一批（过期重置时已先 delete 再 set，单调时钟下即窗口起点升序） */
   private evictOldest(count: number): void {
     if (count <= 0) return;
-    const victims = [...this.buckets.entries()]
-      .sort(([, a], [, b]) => a.start - b.start)
-      .slice(0, count);
-    for (const [key] of victims) this.buckets.delete(key);
+    let remaining = count;
+    for (const key of this.buckets.keys()) {
+      if (remaining <= 0) break;
+      this.buckets.delete(key);
+      remaining -= 1;
+    }
   }
 
   prune(at: number = this.now()): void {
@@ -86,18 +89,60 @@ export class FixedWindowLimiter {
   }
 }
 
+/** 判断 IP（含 ::ffff: 映射前缀）是否为回环或内网保留地址（RFC1918 / ULA / link-local） */
+function isPrivateOrLoopbackIp(rawIp: string): boolean {
+  const ip = rawIp
+    .trim()
+    .toLowerCase()
+    .replace(/^::ffff:/, "");
+  if (ip === "::1" || ip === "localhost") return true;
+  if (ip.includes(".")) {
+    const parts = ip.split(".");
+    if (parts.length !== 4) return false;
+    const nums = parts.map(Number);
+    if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+    const [a, b] = nums as [number, number, number, number];
+    if (a === 127) return true; // 127.0.0.0/8 loopback
+    if (a === 10) return true; // 10.0.0.0/8 RFC1918
+    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC1918
+    if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC1918
+    if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local
+    return false;
+  }
+  // IPv6：fc00::/7 (ULA: fc.. / fd..)、fe80::/10 (link-local: fe8../fe9../fea../feb..)
+  if (/^f[cd][0-9a-f]{2}:/.test(ip)) return true;
+  if (/^fe[89ab][0-9a-f]:/.test(ip)) return true;
+  return false;
+}
+
 /**
- * 请求的来源地址。反代（Lucky/nginx）后面 socket 地址永远是代理机，
- * 只有显式 TRUST_PROXY=1 才采信 X-Forwarded-For 的第一段（部署文档里要求只由反代写入该头）。
+ * 请求的来源地址。
+ *
+ * 只有 `TRUST_PROXY=1` **且**直接连过来的 socket 是回环/内网地址（说明确实经过了反代，
+ * 公网直连哪怕开了 TRUST_PROXY 也不能让它伪造 XFF）时，才采信 `X-Forwarded-For`。
+ * 从逗号分隔列表从右向左挑第一个非内网 IP（反代追加在右侧，防客户端左侧伪造）；
+ * 全是内网 IP 时取最右侧条目。
  */
 export function clientAddress(req: IncomingMessage, trustProxy: boolean): string {
-  if (trustProxy) {
+  const remote = req.socket?.remoteAddress;
+  if (trustProxy && (remote === undefined || isPrivateOrLoopbackIp(remote))) {
     const forwarded = req.headers["x-forwarded-for"];
     const raw = Array.isArray(forwarded) ? forwarded[0] : forwarded;
-    const first = raw?.split(",")[0]?.trim();
-    if (first !== undefined && first !== "") return first;
+    if (typeof raw === "string" && raw.trim() !== "") {
+      const entries = raw
+        .split(",")
+        .map((s) => s.trim())
+        .filter((s) => s !== "");
+      if (entries.length > 0) {
+        for (let i = entries.length - 1; i >= 0; i -= 1) {
+          const entry = entries[i] as string;
+          if (!isPrivateOrLoopbackIp(entry)) return entry;
+        }
+        return entries[entries.length - 1] as string;
+      }
+    }
   }
-  return req.socket.remoteAddress ?? "unknown";
+  return remote ?? "unknown";
 }
 
 /**

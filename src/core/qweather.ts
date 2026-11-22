@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { DateTime } from "luxon";
-import { TZ, nowIso, todayIso } from "../time.js";
-import { HttpError, fetchJson, isTransientNetworkError } from "./http.js";
+import { nowIso, TZ, todayIso } from "../time.js";
+import { fetchJson, HttpError, isTransientNetworkError } from "./http.js";
 import type { JwtSigner } from "./qweather-jwt.js";
 import { getCache, getSetting, setCache, setCacheUntil, setSetting } from "./settings.js";
 
@@ -150,10 +150,11 @@ export const CACHE_TTL_MS = {
 /** 同一进程内对 QWeather 的并发请求上限（《优化请求》要求限制并发）。 */
 export const QWEATHER_MAX_CONCURRENCY = 3;
 
-/** 指数退避：t = b^c（b=2），c 上限 10，单次等待上限 15 分钟。 */
+/** 指数退避：t = b^c（b=2），c 上限 10，单次等待上限 15 分钟（供 backoffDelayMs 单测/公式上限）；实际生产单次等待封顶 30s 以避免拖垮 JOB_TIMEOUT_MINUTES */
 export const BACKOFF_BASE = 2;
 export const BACKOFF_MAX_EXPONENT = 10;
 export const BACKOFF_MAX_WAIT_MS = 15 * 60_000;
+const PRODUCTION_RETRY_MAX_WAIT_MS = 30_000;
 
 /** 供测试注入假 sleep / 假随机数；生产走默认实现。 */
 export interface QweatherDeps {
@@ -169,7 +170,7 @@ const defaultDeps: QweatherDeps = {
   sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   random: Math.random,
   maxAttempts: 3,
-  maxWaitMs: BACKOFF_MAX_WAIT_MS,
+  maxWaitMs: PRODUCTION_RETRY_MAX_WAIT_MS,
 };
 
 let deps: QweatherDeps = defaultDeps;
@@ -335,7 +336,8 @@ function resolveAuth(key: string): QweatherAuth {
  * 统一的 URL + 认证头构造：
  * - JWT 模式：URL 不带 `key=`，带 `Authorization: Bearer <token>`；
  * - API KEY 模式：URL 带 `key=`，不带 Authorization 头。
- * token 只在此处取一次：整个退避重试序列复用同一 token，不逐次重签。
+ * 由 requestQw / requestAirQuality 在每次 attempt 内按需构造：JWT 缓存有效时零成本复用，
+ * 若退避等待跨越了续签窗口则自动重新签发。
  */
 function buildRequest(
   host: string,
@@ -394,13 +396,13 @@ function assertNoErrorBody(body: Record<string, unknown>, api: string): void {
  * body.code=429 这类限流会被当成不可重试，白白绕过退避直接失败。
  */
 async function requestQw(
-  req: QwRequest,
+  makeReq: () => QwRequest,
   auth: QweatherAuth,
   api: string,
 ): Promise<Record<string, unknown>> {
   try {
     return await withRetry(async () => {
-      const body = await gateFetch(req);
+      const body = await gateFetch(makeReq());
       assertQwCode(body.code, api);
       assertNoErrorBody(body, api);
       return body;
@@ -412,12 +414,12 @@ async function requestQw(
 
 /** 空气质量走 v1：失败契约同上，额外按 status 判定可重试性 */
 async function requestAirQuality(
-  req: QwRequest,
+  makeReq: () => QwRequest,
   auth: QweatherAuth,
 ): Promise<Record<string, unknown>> {
   try {
     return await withRetry(async () => {
-      const body = await gateFetch(req);
+      const body = await gateFetch(makeReq());
       assertNoErrorBody(body, "airquality");
       return body;
     });
@@ -532,7 +534,7 @@ export async function geoLookup(
   if (memo !== undefined) return memo;
   const auth = resolveAuth(key);
   const body = (await requestQw(
-    buildRequest(host, "/geo/v2/city/lookup", { location: trimmed }, auth),
+    () => buildRequest(host, "/geo/v2/city/lookup", { location: trimmed }, auth),
     auth,
     "GeoAPI",
   )) as { code?: unknown; location?: Array<{ id: string; lat: string; lon: string }> };
@@ -643,7 +645,7 @@ export async function currentWeather(
   const lon = loc.lon.toFixed(2);
   return cached(db, `qweather:now:${loc.cityId}`, CACHE_TTL_MS.now, async () => {
     const body = (await requestQw(
-      buildRequest(host, `/weather/v1/current/${lat}/${lon}`, { lang: "zh" }, auth),
+      () => buildRequest(host, `/weather/v1/current/${lat}/${lon}`, { lang: "zh" }, auth),
       auth,
       "weather/current",
     )) as Record<string, unknown>;
@@ -702,12 +704,13 @@ export async function forecast(
     CACHE_TTL_MS.daily,
     async () => {
       const body = (await requestQw(
-        buildRequest(
-          host,
-          `/weather/v1/daily/${lat}/${lon}`,
-          { days: String(days), lang: "zh" },
-          auth,
-        ),
+        () =>
+          buildRequest(
+            host,
+            `/weather/v1/daily/${lat}/${lon}`,
+            { days: String(days), lang: "zh" },
+            auth,
+          ),
         auth,
         "weather/daily",
       )) as { days?: Array<Record<string, unknown>> };
@@ -784,7 +787,7 @@ export async function alerts(
   const auth = resolveAuth(key);
   return cached(db, `qweather:alerts:${lat},${lon}`, ttlMs, async () => {
     const body = (await requestQw(
-      buildRequest(host, `/weatheralert/v1/current/${lat}/${lon}`, {}, auth),
+      () => buildRequest(host, `/weatheralert/v1/current/${lat}/${lon}`, {}, auth),
       auth,
       "weatheralert",
     )) as { code?: unknown; metadata?: unknown; alerts?: Array<Record<string, unknown>> };
@@ -855,7 +858,7 @@ export async function airQuality(
   const auth = resolveAuth(key);
   return cached(db, `qweather:air:${lat},${lon}`, CACHE_TTL_MS.air, async () => {
     const body = (await requestAirQuality(
-      buildRequest(host, `/airquality/v1/current/${lat}/${lon}`, { lang: "zh" }, auth),
+      () => buildRequest(host, `/airquality/v1/current/${lat}/${lon}`, { lang: "zh" }, auth),
       auth,
     )) as {
       indexes?: Array<Record<string, unknown>>;

@@ -3,7 +3,6 @@ import { createHmac } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { describe, it } from "node:test";
 import {
-  type ChannelDeliveryInput,
   DEFAULT_CHANNEL,
   getChannel,
   type NotificationChannel,
@@ -58,19 +57,6 @@ function withHookServer(
       fn(url, captured, server)
         .then(() => server.close(() => resolve()))
         .catch((e) => server.close(() => reject(e)));
-    });
-  });
-}
-
-function unusedPort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const server = createServer();
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const addr = server.address();
-      assert.ok(addr !== null && typeof addr === "object");
-      const port = addr.port;
-      server.close(() => resolve(port));
     });
   });
 }

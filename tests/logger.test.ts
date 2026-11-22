@@ -62,6 +62,12 @@ describe("sanitizeLogText", () => {
     );
   });
 
+  it("恰好等于 maxLength 时不加省略号，超过才截断", () => {
+    assert.equal(sanitizeLogText("12345", 5), "12345");
+    assert.equal(sanitizeLogText("12345\n", 5), "12345");
+    assert.equal(sanitizeLogText("123456", 5), "12345…");
+  });
+
   it("正常文本（含中文/emoji）原样保留", () => {
     assert.equal(sanitizeLogText("鉴权失败: /api/status 🚫"), "鉴权失败: /api/status 🚫");
     assert.equal(sanitizeLogText("", 200), "");

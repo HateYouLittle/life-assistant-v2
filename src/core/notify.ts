@@ -7,7 +7,7 @@ import {
   type NotificationChannel,
   removedChannelError,
 } from "./channels.js";
-import { withTransaction } from "./database.js";
+import { withReadTransaction, withTransaction } from "./database.js";
 import { logger } from "./logger.js";
 import { getNotifyPrefs, kindPushDecision } from "./notify-prefs.js";
 import type { PublishInput, PublishResult, Services } from "./registry.js";
@@ -107,7 +107,7 @@ export function setPushRoute(
     channel: channel.name,
   };
   setSetting(db, profileId, "push_route", route);
-  requeueRoute(db, profileId);
+  if (route.enabled) requeueRoute(db, profileId);
   return route;
 }
 
@@ -211,8 +211,7 @@ export function publishProfile(
   const routable = routableRoute(getPushRoute(db, profileId));
   const secret = routeSecret(config, profileId);
   // webhook 看 route secret；log 无凭据通道不受影响。缺凭据时不再落注定失败的投递行。
-  const credentialMissing =
-    routable !== null && routable.channel.requiresSecret && secret === undefined;
+  const credentialMissing = routable?.channel.requiresSecret === true && secret === undefined;
   // 按 kind 的通知偏好：判定必须发生在**建 delivery 之前**。关闭推送的语义是「不打扰，但记录还在」——
   // 若改成「建了 delivery 再投失败」，通知会被投递成功路径标已读、notify.pull 也取不到，
   // 用户既没收到推送也看不到通知。通道白名单用当前路由的通道名判定（无路由时为空串，必然不匹配）。
@@ -678,12 +677,20 @@ export function drainDue(
         // 超预算即返回：未 claim 的行状态仍是 queued，下一轮重新取回，不丢不重。
         if (Date.now() > deadline) return processed;
         const batch = deliverable.slice(i, i + CONCURRENCY);
-        const claimed = await Promise.all(batch.map((row) => deliverOne(db, config, row)));
+        const results = await Promise.allSettled(batch.map((row) => deliverOne(db, config, row)));
         processed += batch.length;
         // 只有真正 claim（status → sending，再落终态或退避）才算推进：
         // deliverOne 在 claim 前因路由/secret 缺失 return 时行仍留在待投集合里，
         // 那种行下一轮会被重新取回，不推进就会自旋。
-        for (const did of claimed) if (did) advanced = true;
+        for (const result of results) {
+          if (result.status === "fulfilled") {
+            if (result.value) advanced = true;
+          } else {
+            logger.error(
+              `outbox 单行投递异常: ${result.reason instanceof Error ? result.reason.message : String(result.reason)}`,
+            );
+          }
+        }
       }
       // 零推进 = 本轮窗口里的行全部原地未动（只有静默时段能做到）。游标已经前移到本批
       // 末尾，所以继续循环是有界的：下一轮只会看到**本批之后**的行，而库里没有新行时
@@ -749,7 +756,7 @@ async function deliverOne(
   // 'sending' 的行（下一轮 recoverStaleSending 虽会复位，但先写后弃本身就是脏状态）。
   const route = getPushRoute(db, row.profile_id);
   const channel = route === null ? null : findChannel(route.channel);
-  if (route === null || channel === null) return false;
+  if (route === null || !route.enabled || channel === null) return false;
   if (channel.requiresUrl && route.url === "") return false;
   const secret = routeSecret(config, row.profile_id);
   if (channel.requiresSecret && secret === undefined) return false;
@@ -772,51 +779,56 @@ async function deliverOne(
     );
   if (claimed.changes !== 1) return false;
 
-  const current = db
-    .prepare("SELECT request_id, generation FROM deliveries WHERE id = ?")
-    .get(row.id) as { request_id: string | null; generation: number } | undefined;
-  // 兼容升级前已落库的 request_id（可能含非 ASCII 路由名）：发请求前再清洗一次。
-  const requestId = headerSafe(current?.request_id ?? claimId);
+  try {
+    const current = db
+      .prepare("SELECT request_id, generation FROM deliveries WHERE id = ?")
+      .get(row.id) as { request_id: string | null; generation: number } | undefined;
+    // 兼容升级前已落库的 request_id（可能含非 ASCII 路由名）：发请求前再清洗一次。
+    const requestId = headerSafe(current?.request_id ?? claimId);
 
-  const outcome = await channel.deliver({
-    profileId: row.profile_id,
-    notificationId: row.notification_id,
-    kind: row.kind,
-    title: row.title,
-    bodyMd: row.body_md,
-    createdAt: row.n_created_at,
-    requestId,
-    generation: row.generation,
-    route: { name: route.name, url: route.url },
-    secret,
-  });
-  if (outcome.status === "sent") {
-    markSent(db, row);
-  } else if (outcome.status === "terminal_failure") {
-    markTerminalFallback(db, row, outcome.error);
-  } else if (outcome.status === "confirmed_failure") {
-    markConfirmedFailure(db, row, outcome.error);
-  } else {
-    markTransportFailure(db, row, outcome.error);
+    const outcome = await channel.deliver({
+      profileId: row.profile_id,
+      notificationId: row.notification_id,
+      kind: row.kind,
+      title: row.title,
+      bodyMd: row.body_md,
+      createdAt: row.n_created_at,
+      requestId,
+      generation: row.generation,
+      route: { name: route.name, url: route.url },
+      secret,
+    });
+    if (outcome.status === "sent") {
+      markSent(db, row);
+    } else if (outcome.status === "terminal_failure") {
+      markTerminalFallback(db, row, outcome.error);
+    } else if (outcome.status === "confirmed_failure") {
+      markConfirmedFailure(db, row, outcome.error);
+    } else {
+      markTransportFailure(db, row, outcome.error);
+    }
+  } catch (e) {
+    logger.error(
+      `outbox 投递异常 (delivery=${row.id}): ${e instanceof Error ? e.message : String(e)}`,
+    );
   }
   // claim 已成功：行无论落到 sent / fallback / 退避重试，都已离开待投集合
   return true;
 }
 
 function markSent(db: DatabaseSync, row: DeliveryRow): void {
-  const tx = db;
-  tx.exec("BEGIN IMMEDIATE");
-  try {
-    tx.prepare(
-      `UPDATE deliveries SET status = 'sent', sent_at = ?, attempts = attempts + 1, transport_failures = 0, updated_at = ?
-       WHERE id = ?`,
-    ).run(nowIso(), nowIso(), row.id);
-    tx.prepare("UPDATE notifications SET read = 1 WHERE id = ?").run(row.notification_id);
-    tx.exec("COMMIT");
-  } catch (e) {
-    tx.exec("ROLLBACK");
-    throw e;
-  }
+  withTransaction(db, () => {
+    const ts = nowIso();
+    const res = db
+      .prepare(
+        `UPDATE deliveries SET status = 'sent', sent_at = ?, attempts = attempts + 1, transport_failures = 0, updated_at = ?
+       WHERE id = ? AND status = 'sending'`,
+      )
+      .run(ts, ts, row.id);
+    if (res.changes > 0) {
+      db.prepare("UPDATE notifications SET read = 1 WHERE id = ?").run(row.notification_id);
+    }
+  });
 }
 
 /**
@@ -824,14 +836,14 @@ function markSent(db: DatabaseSync, row: DeliveryRow): void {
  * 「从未发出不确定请求」的行，清空它才能让路由恢复后重新投递。
  *
  * 但清空 request_started_at 只说明「这个投递世代没在飞」，不说明「换条路由还值得再发」：
- * 走到这里的都是确定性拒绝（4xx/3xx，重试只会原样再被拒），所以另立
+ * 走到这里的都是确定性拒绝（4xx/3xx，重试只会原样再被拒一次），所以另立
  * `deterministic_reject` 标记，让 requeueRoute 能把它与「从未发出过」区分开。
  */
 function markTerminalFallback(db: DatabaseSync, row: DeliveryRow, error: string): void {
   db.prepare(
     `UPDATE deliveries SET status = 'fallback', attempts = attempts + 1,
        request_started_at = NULL, deterministic_reject = 1, last_error = ?, updated_at = ?
-     WHERE id = ?`,
+     WHERE id = ? AND status = 'sending'`,
   ).run(error, nowIso(), row.id);
 }
 
@@ -843,7 +855,7 @@ function markConfirmedFailure(db: DatabaseSync, row: DeliveryRow, error: string)
   db.prepare(
     `UPDATE deliveries SET status = ?, confirmed_failures = ?, attempts = attempts + 1, transport_failures = 0,
        generation = generation + 1, request_id = NULL, request_started_at = NULL, next_attempt_at = ?, last_error = ?, updated_at = ?
-     WHERE id = ?`,
+     WHERE id = ? AND status = 'sending'`,
   ).run(terminal ? "fallback" : "failed", confirmed, nextAt, error, nowIso(), row.id);
 }
 
@@ -855,7 +867,7 @@ function markTransportFailure(db: DatabaseSync, row: DeliveryRow, error: string)
   db.prepare(
     `UPDATE deliveries SET status = ?, transport_failures = ?, attempts = attempts + 1,
        next_attempt_at = ?, last_error = ?, updated_at = ?
-     WHERE id = ?`,
+     WHERE id = ? AND status = 'sending'`,
   ).run(
     terminal ? "fallback" : "failed",
     transport,
@@ -915,78 +927,80 @@ export function deliveryDetailRows(
   db: DatabaseSync,
   query: DeliveryDetailQuery,
 ): DeliveryDetailRows {
-  const { profileId, limit, offset } = query;
-  // Profile 视图要连 notifications 过滤；家庭看板保持「全部投递」的历史口径
-  const profileFilter =
-    profileId === undefined
-      ? { sql: "", params: [] as string[] }
-      : { sql: " AND n.profile_id = ?", params: [profileId] };
-  const count = (sql: string, ...params: (string | number)[]): number =>
-    (db.prepare(sql).get(...params) as { n: number } | undefined)?.n ?? 0;
+  return withReadTransaction(db, () => {
+    const { profileId, limit, offset } = query;
+    // Profile 视图要连 notifications 过滤；家庭看板保持「全部投递」的历史口径
+    const profileFilter =
+      profileId === undefined
+        ? { sql: "", params: [] as string[] }
+        : { sql: " AND n.profile_id = ?", params: [profileId] };
+    const count = (sql: string, ...params: (string | number)[]): number =>
+      (db.prepare(sql).get(...params) as { n: number } | undefined)?.n ?? 0;
 
-  const sentRows = db
-    .prepare(
-      `SELECT d.sent_at FROM deliveries d JOIN notifications n ON n.id = d.notification_id
-       WHERE d.status = 'sent' AND d.sent_at >= ?${profileFilter.sql}`,
-    )
-    .all(query.sentSince7d, ...profileFilter.params) as { sent_at: string }[];
-
-  const items = db
-    .prepare(
-      // 状态页是共享 token 的「家庭看板」，个人账本的月报标题不应出现在这里。
-      // 通知本身没有可见性列，但月报的 dedupe_key 形如 report:<ledgerId>:<YYYY-MM>，
-      // 可据此识别个人账本并只脱敏标题（其余投递仍照常展示）。
-      `SELECT d.id, d.notification_id,
-              CASE
-                WHEN n.kind = 'bookkeeping.monthly' AND EXISTS (
-                  SELECT 1 FROM ledgers l
-                  WHERE l.owner_profile_id IS NOT NULL
-                    AND substr(n.dedupe_key, 1, length('report:' || l.id || ':')) =
-                        'report:' || l.id || ':'
-                ) THEN '（个人账本月报）'
-                ELSE COALESCE(n.title, '（通知已删除）')
-              END AS title,
-              COALESCE(n.profile_id, '-') AS profile_id, d.route_name, d.status, d.attempts,
-              d.confirmed_failures, d.transport_failures, d.created_at, d.sent_at, d.next_attempt_at, d.last_error
-       FROM deliveries d LEFT JOIN notifications n ON n.id = d.notification_id
-       ${profileId === undefined ? "" : "WHERE n.profile_id = ?"}
-       ORDER BY d.created_at DESC, d.id DESC LIMIT ? OFFSET ?`,
-    )
-    .all(
-      ...(profileId === undefined ? [limit, offset] : [profileId, limit, offset]),
-    ) as unknown as DeliveryDetailRow[];
-
-  const itemsTotal =
-    profileId === undefined
-      ? count("SELECT COUNT(*) AS n FROM deliveries")
-      : count(
-          `SELECT COUNT(*) AS n FROM deliveries d
-           JOIN notifications n ON n.id = d.notification_id WHERE n.profile_id = ?`,
-          profileId,
-        );
-  const countByStatus = (status: string): number =>
-    count(
-      `SELECT COUNT(*) AS n FROM deliveries d JOIN notifications n ON n.id = d.notification_id
-       WHERE d.status = ?${profileFilter.sql}`,
-      status,
-      ...profileFilter.params,
-    );
-  return {
-    sentAt: sentRows.map((r) => r.sent_at),
-    items,
-    itemsTotal,
-    counts: {
-      queued: countByStatus("queued"),
-      failed: countByStatus("failed"),
-      fallback: countByStatus("fallback"),
-      sent_24h: count(
-        `SELECT COUNT(*) AS n FROM deliveries d JOIN notifications n ON n.id = d.notification_id
+    const sentRows = db
+      .prepare(
+        `SELECT d.sent_at FROM deliveries d JOIN notifications n ON n.id = d.notification_id
          WHERE d.status = 'sent' AND d.sent_at >= ?${profileFilter.sql}`,
-        query.sentSince24h,
+      )
+      .all(query.sentSince7d, ...profileFilter.params) as { sent_at: string }[];
+
+    const items = db
+      .prepare(
+        // 状态页是共享 token 的「家庭看板」，个人账本的月报标题不应出现在这里。
+        // 通知本身没有可见性列，但月报的 dedupe_key 形如 report:<ledgerId>:<YYYY-MM>，
+        // 可据此识别个人账本并只脱敏标题（其余投递仍照常展示）。
+        `SELECT d.id, d.notification_id,
+                CASE
+                  WHEN n.kind = 'bookkeeping.monthly' AND EXISTS (
+                    SELECT 1 FROM ledgers l
+                    WHERE l.owner_profile_id IS NOT NULL
+                      AND substr(n.dedupe_key, 1, length('report:' || l.id || ':')) =
+                          'report:' || l.id || ':'
+                  ) THEN '（个人账本月报）'
+                  ELSE COALESCE(n.title, '（通知已删除）')
+                END AS title,
+                COALESCE(n.profile_id, '-') AS profile_id, d.route_name, d.status, d.attempts,
+                d.confirmed_failures, d.transport_failures, d.created_at, d.sent_at, d.next_attempt_at, d.last_error
+         FROM deliveries d LEFT JOIN notifications n ON n.id = d.notification_id
+         ${profileId === undefined ? "" : "WHERE n.profile_id = ?"}
+         ORDER BY d.created_at DESC, d.id DESC LIMIT ? OFFSET ?`,
+      )
+      .all(
+        ...(profileId === undefined ? [limit, offset] : [profileId, limit, offset]),
+      ) as unknown as DeliveryDetailRow[];
+
+    const itemsTotal =
+      profileId === undefined
+        ? count("SELECT COUNT(*) AS n FROM deliveries")
+        : count(
+            `SELECT COUNT(*) AS n FROM deliveries d
+             JOIN notifications n ON n.id = d.notification_id WHERE n.profile_id = ?`,
+            profileId,
+          );
+    const countByStatus = (status: string): number =>
+      count(
+        `SELECT COUNT(*) AS n FROM deliveries d JOIN notifications n ON n.id = d.notification_id
+         WHERE d.status = ?${profileFilter.sql}`,
+        status,
         ...profileFilter.params,
-      ),
-    },
-  };
+      );
+    return {
+      sentAt: sentRows.map((r) => r.sent_at),
+      items,
+      itemsTotal,
+      counts: {
+        queued: countByStatus("queued"),
+        failed: countByStatus("failed"),
+        fallback: countByStatus("fallback"),
+        sent_24h: count(
+          `SELECT COUNT(*) AS n FROM deliveries d JOIN notifications n ON n.id = d.notification_id
+           WHERE d.status = 'sent' AND d.sent_at >= ?${profileFilter.sql}`,
+          query.sentSince24h,
+          ...profileFilter.params,
+        ),
+      },
+    };
+  });
 }
 
 /** 取某 Profile 最新的未读通知（pull 用），按创建时间倒序 */
@@ -1049,27 +1063,29 @@ export function notificationHistoryPage(
   db: DatabaseSync,
   q: NotificationHistoryQuery,
 ): { total: number; rows: NotificationHistoryRow[] } {
-  const conditions = ["profile_id = ?"];
-  const params: (string | number)[] = [q.profileId];
-  if (q.kind !== undefined) {
-    conditions.push("kind = ?");
-    params.push(q.kind);
-  }
-  if (q.unreadOnly) conditions.push("read = 0");
-  const where = conditions.join(" AND ");
-
-  const total = (
-    db.prepare(`SELECT COUNT(*) AS n FROM notifications WHERE ${where}`).get(...params) as {
-      n: number;
+  return withReadTransaction(db, () => {
+    const conditions = ["profile_id = ?"];
+    const params: (string | number)[] = [q.profileId];
+    if (q.kind !== undefined) {
+      conditions.push("kind = ?");
+      params.push(q.kind);
     }
-  ).n;
-  const rows = db
-    .prepare(
-      `SELECT id, kind, title, created_at, read FROM notifications WHERE ${where}
-       ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
-    )
-    .all(...params, q.limit, q.offset) as NotificationHistoryRow[];
-  return { total, rows };
+    if (q.unreadOnly) conditions.push("read = 0");
+    const where = conditions.join(" AND ");
+
+    const total = (
+      db.prepare(`SELECT COUNT(*) AS n FROM notifications WHERE ${where}`).get(...params) as {
+        n: number;
+      }
+    ).n;
+    const rows = db
+      .prepare(
+        `SELECT id, kind, title, created_at, read FROM notifications WHERE ${where}
+         ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
+      )
+      .all(...params, q.limit, q.offset) as NotificationHistoryRow[];
+    return { total, rows };
+  });
 }
 
 /** 一批通知的全部投递（按通知、创建时间倒序、id 倒序），ids 为空返回 [] */

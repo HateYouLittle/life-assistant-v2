@@ -64,7 +64,9 @@ export function kindPushDecision(
   kind: string,
   routeChannel: string,
 ): { push: boolean; reason?: string } {
-  const merged: NotifyKindPref = { ...DEFAULT_KIND_PREFS[kind], ...prefs[kind] };
+  const def = Object.hasOwn(DEFAULT_KIND_PREFS, kind) ? DEFAULT_KIND_PREFS[kind] : undefined;
+  const user = Object.hasOwn(prefs, kind) ? prefs[kind] : undefined;
+  const merged: NotifyKindPref = { ...def, ...user };
   if (merged.push === false) return { push: false, reason: "该类型已关闭主动推送" };
   if (merged.channels !== undefined && !merged.channels.includes(routeChannel)) {
     return { push: false, reason: `该类型只允许通道 ${merged.channels.join("/")}` };

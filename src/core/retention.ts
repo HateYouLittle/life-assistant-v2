@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import { withTransaction } from "./database.js";
 import { logger } from "./logger.js";
 import { recurrenceDeclaresCount } from "./recurrence.js";
 
@@ -130,38 +131,48 @@ export function retentionPreview(db: DatabaseSync, now: number = Date.now()): Re
 
 /** 执行保留策略；返回各表删除行数。与 preview 共用同一份判定，避免预演与实删不一致。 */
 export function runRetention(db: DatabaseSync, now: number = Date.now()): RetentionPreview {
-  const plan = retentionPreview(db, now);
+  const result = withTransaction(db, () => {
+    const notifCutoff = cutoffIso(NOTIFICATION_RETENTION_DAYS, now);
+    const deliveriesRow = db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM deliveries d
+         WHERE d.notification_id IN (
+           SELECT n.id FROM notifications n WHERE ${notificationCleanupWhere("n")}
+         )`,
+      )
+      .get(notifCutoff) as { n: number };
 
-  const deletedNotifications = db
-    .prepare(`DELETE FROM notifications WHERE ${notificationCleanupWhere("notifications")}`)
-    .run(cutoffIso(NOTIFICATION_RETENTION_DAYS, now));
+    const deletedNotifications = db
+      .prepare(`DELETE FROM notifications WHERE ${notificationCleanupWhere("notifications")}`)
+      .run(notifCutoff);
 
-  // count 判定必须与预演同源（cancelledScheduleCleanupIds）；按 id 删除，
-  // 因为判定走 JS 解析而不是 SQL 片段。
-  const scheduleIds = cancelledScheduleCleanupIds(
-    db,
-    cutoffIso(CANCELLED_SCHEDULE_RETENTION_DAYS, now),
-  );
-  const deletedSchedules =
-    scheduleIds.length === 0
-      ? 0
-      : Number(
-          db
-            .prepare("DELETE FROM schedules WHERE id IN (SELECT value FROM json_each(?))")
-            .run(JSON.stringify(scheduleIds)).changes,
-        );
+    // count 判定必须与预演同源（cancelledScheduleCleanupIds）；按 id 删除，
+    // 因为判定走 JS 解析而不是 SQL 片段。
+    const scheduleIds = cancelledScheduleCleanupIds(
+      db,
+      cutoffIso(CANCELLED_SCHEDULE_RETENTION_DAYS, now),
+    );
+    const deletedSchedules =
+      scheduleIds.length === 0
+        ? 0
+        : Number(
+            db
+              .prepare("DELETE FROM schedules WHERE id IN (SELECT value FROM json_each(?))")
+              .run(JSON.stringify(scheduleIds)).changes,
+          );
 
-  const result: RetentionPreview = {
-    notifications: Number(deletedNotifications.changes),
-    deliveries: plan.deliveries,
-    cancelledSchedules: deletedSchedules,
-    auditLog: 0,
-  };
-  // 审计日志：最近半年可查即可，更早的留在备份库里
-  const deletedAudit = db
-    .prepare("DELETE FROM audit_log WHERE created_at < ?")
-    .run(cutoffIso(AUDIT_RETENTION_DAYS, now));
-  result.auditLog = Number(deletedAudit.changes);
+    // 审计日志：最近半年可查即可，更早的留在备份库里
+    const deletedAudit = db
+      .prepare("DELETE FROM audit_log WHERE created_at < ?")
+      .run(cutoffIso(AUDIT_RETENTION_DAYS, now));
+
+    return {
+      notifications: Number(deletedNotifications.changes),
+      deliveries: deliveriesRow.n,
+      cancelledSchedules: deletedSchedules,
+      auditLog: Number(deletedAudit.changes),
+    };
+  });
   if (result.notifications > 0 || result.cancelledSchedules > 0 || result.auditLog > 0) {
     logger.info(
       `保留策略清理：通知 ${result.notifications} 条（含投递 ${result.deliveries} 条）、已取消日程 ${result.cancelledSchedules} 条、审计 ${result.auditLog} 条`,

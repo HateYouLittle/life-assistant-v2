@@ -1095,6 +1095,58 @@ describe("outbox 投递", () => {
       cleanupTestEnv(env);
     }
   });
+
+  it("deliverOne 兜底守卫：路由被禁用时即使直接入队也不会 claim 成 sending", async () => {
+    const env = makeTestEnv({ PROFILE_ROUTE_SECRETS_JSON: JSON.stringify({ default: SECRET }) });
+    try {
+      setPushRoute(env.db, "default", {
+        url: "http://127.0.0.1:9/hook",
+        name: "r1",
+        enabled: false,
+      });
+      const id = seedDueDelivery(env.db, "default", "r1", "2000-01-01T00:00:00.000Z");
+      await drainDue(env.db, env.config);
+      const row = deliveryRows(env.db).find((r) => r.id === id);
+      assert.equal(row?.status, "fallback");
+      assert.equal(row?.last_error, "route removed");
+    } finally {
+      cleanupTestEnv(env);
+    }
+  });
+
+  it("同批投递隔离（Promise.allSettled）：单行 markSent 异常不阻断同批兄弟投递", async () => {
+    const env = makeTestEnv({
+      PROFILE_ROUTE_SECRETS_JSON: JSON.stringify({ p1: SECRET, p2: SECRET }),
+    });
+    try {
+      await withHookServer(
+        (_req, res) => {
+          res.writeHead(200);
+          res.end("ok");
+        },
+        async (url) => {
+          ensureP(env.db, "p1");
+          ensureP(env.db, "p2");
+          setPushRoute(env.db, "p1", { url, name: "r1" });
+          setPushRoute(env.db, "p2", { url, name: "r2" });
+          const d1 = seedDueDelivery(env.db, "p1", "r1", "2000-01-01T00:00:00.000Z");
+          const d2 = seedDueDelivery(env.db, "p2", "r2", "2000-01-01T00:00:00.000Z");
+          // 让 p1 的 deliveries 更新成 sent 时抛错，模拟单行落库异常
+          env.db.exec(
+            `CREATE TRIGGER fail_d1 BEFORE UPDATE OF status ON deliveries
+             WHEN NEW.id = '${d1}' AND NEW.status = 'sent'
+             BEGIN SELECT RAISE(ABORT, 'markSent boom'); END`,
+          );
+          await drainDue(env.db, env.config);
+          const rows = new Map(deliveryRows(env.db).map((r) => [r.id as string, r]));
+          assert.equal(rows.get(d1)?.status, "sending", "异常行留在 sending 等下轮恢复");
+          assert.equal(rows.get(d2)?.status, "sent", "兄弟行必须正常完成并标 sent");
+        },
+      );
+    } finally {
+      cleanupTestEnv(env);
+    }
+  });
 });
 
 function ensureP(db: TestEnv["db"], id: string): void {

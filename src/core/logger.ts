@@ -61,12 +61,18 @@ function isUnsafeLogCodePoint(code: number): boolean {
  * 用于把请求路径、失败原因等**外部可控文本**拼进日志；内部固定文案不需要调用。
  */
 export function sanitizeLogText(value: string, maxLength = 200): string {
+  if (maxLength <= 0) {
+    for (const ch of value) {
+      if (!isUnsafeLogCodePoint(ch.codePointAt(0) ?? 0)) return "…";
+    }
+    return "";
+  }
   let out = "";
   for (const ch of value) {
     const code = ch.codePointAt(0) ?? 0;
     if (isUnsafeLogCodePoint(code)) continue;
-    out += ch;
     if (out.length >= maxLength) return `${out}…`;
+    out += ch;
   }
   return out;
 }

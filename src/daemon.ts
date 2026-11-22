@@ -6,9 +6,9 @@ import type { DatabaseSync } from "node:sqlite";
 import { getRequestListener } from "@hono/node-server";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { z } from "zod";
 import { DateTime } from "luxon";
 import cron from "node-cron";
+import { z } from "zod";
 import { bindHost, loadConfig, parseProfileId, type ResolvedConfig, urlHost } from "./config.js";
 import { bearerToken, resolveIdentity, tokenFingerprint } from "./core/auth.js";
 import { openDatabase } from "./core/database.js";
@@ -104,6 +104,9 @@ async function buildMcpServer(
   }
   const transport = new StreamableHTTPServerTransport({
     sessionIdGenerator: () => randomUUID(),
+    onsessioninitialized: (sessionId) => {
+      sessions.set(sessionId, { profileId, server, transport, lastSeen: Date.now() });
+    },
     onsessionclosed: (sessionId) => {
       sessions.delete(sessionId);
       logger.debug(`MCP 会话关闭: ${sessionId}`);
@@ -144,6 +147,11 @@ export function sweepSessions(nowMs: number = Date.now()): number {
   return removed;
 }
 
+const SECURITY_HEADERS = {
+  "X-Content-Type-Options": "nosniff",
+  "Cache-Control": "no-store",
+} as const;
+
 async function handleMcp(
   req: IncomingMessage,
   res: ServerResponse,
@@ -166,7 +174,7 @@ async function handleMcp(
     logger.warn(
       `鉴权失败: /mcp from ${sanitizeLogText(clientAddress(req, config.trustProxy), 100)}（master/Profile token 均不匹配）`,
     );
-    res.writeHead(401, { "Content-Type": "application/json" });
+    res.writeHead(401, { "Content-Type": "application/json", ...SECURITY_HEADERS });
     res.end(
       JSON.stringify({
         jsonrpc: "2.0",
@@ -184,7 +192,7 @@ async function handleMcp(
   if (typeof headerSession === "string" && headerSession !== "") {
     const session = sessions.get(headerSession);
     if (session === undefined) {
-      res.writeHead(404, { "Content-Type": "application/json" });
+      res.writeHead(404, { "Content-Type": "application/json", ...SECURITY_HEADERS });
       res.end(
         JSON.stringify({
           jsonrpc: "2.0",
@@ -200,12 +208,12 @@ async function handleMcp(
     // 会话 id 是随机 UUID，但仍要校验身份与创建会话时的 Profile 一致：
     // 否则拿到别人会话 id 的 Profile token 可以借道读写他人数据。
     if (identity.kind === "profile" && identity.profileId !== session.profileId) {
-      incCounter("auth_failed_total");
+      incCounter("auth_forbidden_total");
       // session id 来自请求头（理论上可控文本）：净化+截断后再拼日志。
       logger.warn(
         `鉴权失败: /mcp 会话 ${sanitizeLogText(headerSession, 80)} 属于 ${session.profileId}，但当前 token 绑定 ${identity.profileId}`,
       );
-      res.writeHead(403, { "Content-Type": "application/json" });
+      res.writeHead(403, { "Content-Type": "application/json", ...SECURITY_HEADERS });
       res.end(
         JSON.stringify({
           jsonrpc: "2.0",
@@ -239,7 +247,7 @@ async function handleMcp(
       profileId = parseProfileId(rawProfile, "X-Hermes-Profile");
     } catch (e) {
       // 客户端头非法属于请求错误（400），不应落到 500 被当成服务端故障
-      res.writeHead(400, { "Content-Type": "application/json" });
+      res.writeHead(400, { "Content-Type": "application/json", ...SECURITY_HEADERS });
       res.end(
         JSON.stringify({
           jsonrpc: "2.0",
@@ -254,7 +262,12 @@ async function handleMcp(
   await transport.handleRequest(req, res);
   const sessionId = transport.sessionId;
   if (typeof sessionId === "string" && sessionId !== "") {
-    sessions.set(sessionId, { profileId, server, transport, lastSeen: Date.now() });
+    const existing = sessions.get(sessionId);
+    if (existing !== undefined) {
+      existing.lastSeen = Date.now();
+    } else {
+      sessions.set(sessionId, { profileId, server, transport, lastSeen: Date.now() });
+    }
     logger.info(`MCP 会话建立: ${sessionId} (profile=${profileId})`);
     sweepSessions();
     return;
@@ -318,7 +331,10 @@ export function createHttpHandler(
   return (req, res) => {
     const verdict = guard(req);
     if (!verdict.ok) {
-      res.writeHead(verdict.status, { "Content-Type": "application/json; charset=utf-8" });
+      res.writeHead(verdict.status, {
+        "Content-Type": "application/json; charset=utf-8",
+        ...SECURITY_HEADERS,
+      });
       res.end(JSON.stringify({ ok: false, error: verdict.body }));
       return;
     }
@@ -329,25 +345,26 @@ export function createHttpHandler(
     // 成真实业务路由，用前缀匹配会让它整段跳过限流（公网可无限打 /api/*、刷鉴权失败日志）。
     if (config.rateLimitPerMinute > 0 && !isProbeExemptPath(url)) {
       const ipDecision = limiter.take(`ip:${clientAddress(req, config.trustProxy)}`);
-      const presented = bearerToken(req.headers.authorization);
-      // query token 不参与限流：它只用于状态页首次引导，且会进 URL/日志。
-      const identity =
-        presented === undefined
-          ? null
-          : resolveIdentity({
-              masterToken: config.webApiToken,
-              profileTokens: config.profileTokens,
-              authorization: req.headers.authorization,
-            });
-      const tokenDecision =
-        presented === undefined || identity === null
-          ? { allowed: true, retryAfterMs: 0 }
-          : limiter.take(`t:${tokenFingerprint(presented)}`);
-      const denied = !ipDecision.allowed
+      let denied: { allowed: boolean; retryAfterMs: number } | null = !ipDecision.allowed
         ? ipDecision
-        : !tokenDecision.allowed
-          ? tokenDecision
-          : null;
+        : null;
+      if (denied === null) {
+        const presented = bearerToken(req.headers.authorization);
+        // query token 不参与限流：它只用于状态页首次引导，且会进 URL/日志。
+        const identity =
+          presented === undefined
+            ? null
+            : resolveIdentity({
+                masterToken: config.webApiToken,
+                profileTokens: config.profileTokens,
+                authorization: req.headers.authorization,
+              });
+        const tokenDecision =
+          presented === undefined || identity === null
+            ? { allowed: true, retryAfterMs: 0 }
+            : limiter.take(`t:${tokenFingerprint(presented)}`);
+        if (!tokenDecision.allowed) denied = tokenDecision;
+      }
       if (denied !== null) {
         incCounter("rate_limited_total");
         // URL 里可能有 `?token=`（状态页引导）/`?sig=`（日历订阅）：日志前打码，
@@ -358,25 +375,32 @@ export function createHttpHandler(
         res.writeHead(429, {
           "Content-Type": "application/json; charset=utf-8",
           "Retry-After": String(Math.max(1, Math.ceil(denied.retryAfterMs / 1000))),
+          ...SECURITY_HEADERS,
         });
         res.end(JSON.stringify({ ok: false, error: "too many requests" }));
         return;
       }
     }
     if (req.url !== undefined && isMcpPath(req.url)) {
-      // MCP 按 handler Promise 追踪（工具执行真正结束才算完），不跟 SSE socket 走
-      const done = hooks.inFlight?.begin();
+      // MCP 按 handler Promise 追踪（工具执行真正结束才算完），不跟 GET SSE 长连接走
+      const done = req.method === "GET" ? undefined : hooks.inFlight?.begin();
       handleMcp(req, res, db, config)
         .catch((e) => {
           logger.error(`MCP 请求处理失败: ${errorMessage(e)}`);
-          if (!res.headersSent) res.writeHead(500, { "Content-Type": "application/json" });
-          res.end(
-            JSON.stringify({
-              jsonrpc: "2.0",
-              error: { code: -32603, message: "Internal error" },
-              id: null,
-            }),
-          );
+          if (!res.writableEnded) {
+            if (!res.headersSent) {
+              res.writeHead(500, { "Content-Type": "application/json", ...SECURITY_HEADERS });
+              res.end(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  error: { code: -32603, message: "Internal error" },
+                  id: null,
+                }),
+              );
+            } else {
+              res.end();
+            }
+          }
         })
         .finally(() => done?.());
       return;
@@ -529,41 +553,77 @@ export async function startDaemon(env: NodeJS.ProcessEnv = process.env): Promise
     lock.release();
     throw e;
   }
-  // 上次进程退出时仍处于 running 的记录一律标 failed，否则状态页会永远显示「运行中」
-  const interruptedRuns = markInterruptedJobRuns(db);
-  if (interruptedRuns > 0) logger.warn(`已把 ${interruptedRuns} 条中断的 job 运行记录标记为失败`);
-  // QWeather 用量计量：先把今天的计数读回内存（重启不清零），之后每次出网自增并落库
-  seedQweatherUsage(readQweatherUsage(db));
-  setQweatherUsageSink((day) => bumpQweatherUsage(db, day));
-  initRuntime({ db, config, services: createServices(db, config) });
-  registerAllModules();
 
-  // 在途 HTTP/MCP 请求追踪（P2-8）：停机时先拒绝新请求、再等在途收敛，最后才关库。
-  // `httpServer.close()` 只停止 accept，keep-alive 上的 MCP 长连接仍能发新请求。
-  const inFlightHttp = createInFlightTracker();
-  const requestHandler = createHttpHandler(config, db, { inFlight: inFlightHttp });
-  const httpServer = createServer((req, res) => {
-    if (inFlightHttp.closed) {
-      // 停机窗口内的新请求直接 503，并明确 Connection: close，让客户端重试到新实例
-      res.writeHead(503, {
-        "Content-Type": "application/json; charset=utf-8",
-        Connection: "close",
-      });
-      res.end(JSON.stringify({ ok: false, error: "shutting down" }));
-      return;
-    }
-    try {
-      requestHandler(req, res);
-    } catch (e) {
-      logger.error(`请求处理异常: ${errorMessage(e)}`);
-      if (!res.headersSent) res.writeHead(500, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: false, error: "internal error" }));
-    }
-  });
+  let httpServer: ReturnType<typeof createServer>;
+  let jobRunner: JobRunner;
+  let inFlightHttp: InFlightTracker;
+  let jobSpecs: { module: string; def: JobDef; expr: string }[];
+  try {
+    // 上次进程退出时仍处于 running 的记录一律标 failed，否则状态页会永远显示「运行中」
+    const interruptedRuns = markInterruptedJobRuns(db);
+    if (interruptedRuns > 0) logger.warn(`已把 ${interruptedRuns} 条中断的 job 运行记录标记为失败`);
+    // QWeather 用量计量：先把今天的计数读回内存（重启不清零），之后每次出网自增并落库
+    seedQweatherUsage(readQweatherUsage(db));
+    setQweatherUsageSink((day) => bumpQweatherUsage(db, day));
+    initRuntime({ db, config, services: createServices(db, config) });
+    registerAllModules();
 
-  // job 互斥执行 + 运行记录：见 core/job-runner.ts（P1-3 修 busy 泄漏）。
-  // inFlightJobs 是停机时等待收敛的在途 Promise（按 name 存）。
-  const jobRunner = createJobRunner(db, { timeoutMs: config.jobTimeoutMs });
+    // 在途 HTTP/MCP 请求追踪（P2-8）：停机时先拒绝新请求、再等在途收敛，最后才关库。
+    // `httpServer.close()` 只停止 accept，keep-alive 上的 MCP 长连接仍能发新请求。
+    inFlightHttp = createInFlightTracker();
+    const requestHandler = createHttpHandler(config, db, { inFlight: inFlightHttp });
+    httpServer = createServer((req, res) => {
+      if (inFlightHttp.closed) {
+        // 停机窗口内的新请求直接 503，并明确 Connection: close，让客户端重试到新实例
+        res.writeHead(503, {
+          "Content-Type": "application/json; charset=utf-8",
+          Connection: "close",
+          ...SECURITY_HEADERS,
+        });
+        res.end(JSON.stringify({ ok: false, error: "shutting down" }));
+        return;
+      }
+      try {
+        requestHandler(req, res);
+      } catch (e) {
+        logger.error(`请求处理异常: ${errorMessage(e)}`);
+        if (!res.writableEnded) {
+          if (!res.headersSent) {
+            res.writeHead(500, { "Content-Type": "application/json", ...SECURITY_HEADERS });
+            res.end(JSON.stringify({ ok: false, error: "internal error" }));
+          } else {
+            res.end();
+          }
+        }
+      }
+    });
+
+    // job 互斥执行 + 运行记录：见 core/job-runner.ts（P1-3 修 busy 泄漏）。
+    // inFlightJobs 是停机时等待收敛的在途 Promise（按 name 存）。
+    jobRunner = createJobRunner(db, { timeoutMs: config.jobTimeoutMs });
+
+    // 先把所有 cron 表达式校验完（纯计算，不注册定时器）：配置错误必须在监听之前暴露。
+    jobSpecs = allJobs().map(({ module, def }) => {
+      const expr = typeof def.cron === "function" ? def.cron() : def.cron;
+      if (!cron.validate(expr)) throw new Error(`Job ${def.name} 的 cron 不合法: ${expr}`);
+      return { module, def, expr };
+    });
+
+    // 监听成功之前不得装配任何定时器（信号处理同理）：端口被占 —— systemd Restart=always
+    // 重启时的常见情形 —— 会让旧实现留下一个「启动失败但不退出」的僵尸实例，它的 20s drain
+    // 会把在跑实例正处于 sending 的投递复位重投（recoverStaleSending），同一条通知推两次。
+    // listen 用主机必须剥掉 IPv6 方括号（`[::1]` → `::1`），否则 Node 解析失败拒绝启动
+    await new Promise<void>((resolve, reject) => {
+      httpServer.once("error", reject);
+      httpServer.listen(config.port, bindHost(config.host), () => resolve());
+    });
+  } catch (e) {
+    setQweatherUsageSink(null);
+    db.close();
+    lock.release();
+    throw e;
+  }
+
   const inFlightJobs = jobRunner.inFlight;
   async function tickAll(at: DateTime): Promise<void> {
     for (const module of getModules()) {
@@ -575,34 +635,6 @@ export async function startDaemon(env: NodeJS.ProcessEnv = process.env): Promise
       }
     }
   }
-
-  // 先把所有 cron 表达式校验完（纯计算，不注册定时器）：配置错误必须在监听之前暴露。
-  let jobSpecs: { module: string; def: JobDef; expr: string }[];
-  try {
-    jobSpecs = allJobs().map(({ module, def }) => {
-      const expr = typeof def.cron === "function" ? def.cron() : def.cron;
-      if (!cron.validate(expr)) throw new Error(`Job ${def.name} 的 cron 不合法: ${expr}`);
-      return { module, def, expr };
-    });
-  } catch (e) {
-    // 配置错误不该留下孤儿锁：调用方会 exit，但锁文件里的 pid 仍指向本进程
-    db.close();
-    lock.release();
-    throw e;
-  }
-
-  // 监听成功之前不得装配任何定时器（信号处理同理）：端口被占 —— systemd Restart=always
-  // 重启时的常见情形 —— 会让旧实现留下一个「启动失败但不退出」的僵尸实例，它的 20s drain
-  // 会把在跑实例正处于 sending 的投递复位重投（recoverStaleSending），同一条通知推两次。
-  // listen 用主机必须剥掉 IPv6 方括号（`[::1]` → `::1`），否则 Node 解析失败拒绝启动
-  await new Promise<void>((resolve, reject) => {
-    httpServer.once("error", reject);
-    httpServer.listen(config.port, bindHost(config.host), () => resolve());
-  }).catch((e: unknown) => {
-    db.close();
-    lock.release();
-    throw e;
-  });
 
   /**
    * node-cron 会把回调里抛出的同步异常吞掉（emit('task-failed')，没人监听就彻底静默，
@@ -651,9 +683,11 @@ export async function startDaemon(env: NodeJS.ProcessEnv = process.env): Promise
   logger.info(
     `MCP 端点: http://${urlHost(config.host)}:${config.port}/mcp  数据目录: ${config.dataDir}`,
   );
+  const authEnabled =
+    config.webApiToken !== undefined || Object.keys(config.profileTokens).length > 0;
   logger.info(
     `已注册 ${allTools().length} 个工具、${allJobs().length} 个定时任务、${getModules().length} 个模块` +
-      (config.webApiToken === undefined ? "（未启用鉴权，仅回环地址）" : "（已启用 token 鉴权）"),
+      (authEnabled ? "（已启用 token 鉴权）" : "（未启用鉴权，仅回环地址）"),
   );
 
   // onStart 是非阻塞引导（不挡启动），但必须在关库前收敛：否则 stop() 关掉数据库后
@@ -698,93 +732,105 @@ export async function startDaemon(env: NodeJS.ProcessEnv = process.env): Promise
     );
   }
 
-  let stopped = false;
-  const stop = async (): Promise<void> => {
-    if (stopped) return;
-    stopped = true;
-    try {
-      // 先拒绝新请求（含 keep-alive 连接上的新请求），再停定时器
-      inFlightHttp.close();
-      for (const task of tasks) task.stop();
-      clearInterval(drainTimer);
-      // 先停止接受新连接（已建立的在途请求继续处理），避免更长的 job/drain 等待期间
-      // 又冒出新请求写库。最后用 closeAllConnections 强制收敛。
-      const serverClosed = new Promise<void>((resolve) => httpServer.close(() => resolve()));
-      // 先等 onStart / 启动补发收敛：它们可能在等待期间才把 job 放进 inFlightJobs。
-      // 若先等 inFlightJobs 再等 onStart，补发刚启动的 job（如 daily_backup 的 VACUUM）
-      // 会落在两次等待之间的缝隙里，db.close() 之后仍在写库。
-      if (onStartTasks.length > 0) {
-        await Promise.race([
-          Promise.allSettled(onStartTasks),
-          new Promise<void>((resolve) => setTimeout(resolve, 3000).unref()),
-        ]);
-      }
-      // 再等 cron job / tick 收敛：它们可能在 await 网络后发布通知并触发新一轮 drain。
-      // 停止定时器后不会再有新 job 启动；循环是为了兜住「等待期间刚好进入 finally」的窗口。
-      const jobDeadline = Date.now() + JOB_SHUTDOWN_WAIT_MS;
-      while (inFlightJobs.size > 0 && Date.now() < jobDeadline) {
-        await Promise.race([
-          Promise.allSettled([...inFlightJobs.values()]),
-          new Promise<void>((resolve) =>
-            setTimeout(resolve, Math.min(250, Math.max(0, jobDeadline - Date.now()))).unref(),
-          ),
-        ]);
-      }
-      // 超时僵尸：已从 inFlight 摘掉、但 handler 仍在后台跑。给 2s grace 让它们收敛，
-      // 收不回就 warn 后继续关库 —— 迟到写入会撞 "database is not open"（job-runner 里
-      // 已被 catch 成 warn），但不能让停机无限等一个挂死 handler。
-      if (jobRunner.zombies.size > 0) {
-        const names = [...jobRunner.zombies.keys()].join(", ");
-        logger.warn(
-          `停机时仍有 ${jobRunner.zombies.size} 个超时任务在后台运行（${names}），最多再等 2s`,
-        );
-        await Promise.race([
-          Promise.allSettled([...jobRunner.zombies.values()]),
-          // 这里**不能** unref：停机时事件循环很可能只剩这一个 handle，unref 后这个
-          // race 可能永远不 resolve，后面的 cancelPendingDrain/db.close() 就都被跳过
-          new Promise<void>((resolve) => setTimeout(resolve, 2000)),
-        ]);
+  let stopPromise: Promise<void> | null = null;
+  const stop = (): Promise<void> => {
+    if (stopPromise !== null) return stopPromise;
+    stopPromise = (async () => {
+      try {
+        // 先拒绝新请求（含 keep-alive 连接上的新请求），再停定时器
+        inFlightHttp.close();
+        for (const task of tasks) task.stop();
+        clearInterval(drainTimer);
+        // 先停止接受新连接（已建立的在途请求继续处理），避免更长的 job/drain 等待期间
+        // 又冒出新请求写库。最后用 closeAllConnections 强制收敛。
+        const serverClosed = new Promise<void>((resolve) => httpServer.close(() => resolve()));
+        // 先等 onStart / 启动补发收敛：它们可能在等待期间才把 job 放进 inFlightJobs。
+        // 若先等 inFlightJobs 再等 onStart，补发刚启动的 job（如 daily_backup 的 VACUUM）
+        // 会落在两次等待之间的缝隙里，db.close() 之后仍在写库。
+        if (onStartTasks.length > 0) {
+          await Promise.race([
+            Promise.allSettled(onStartTasks),
+            new Promise<void>((resolve) => setTimeout(resolve, 3000).unref()),
+          ]);
+        }
+        // 再等 cron job / tick 收敛：它们可能在 await 网络后发布通知并触发新一轮 drain。
+        // 停止定时器后不会再有新 job 启动；循环是为了兜住「等待期间刚好进入 finally」的窗口。
+        const jobDeadline = Date.now() + JOB_SHUTDOWN_WAIT_MS;
+        while (inFlightJobs.size > 0 && Date.now() < jobDeadline) {
+          await Promise.race([
+            Promise.allSettled([...inFlightJobs.values()]),
+            new Promise<void>((resolve) =>
+              setTimeout(resolve, Math.min(250, Math.max(0, jobDeadline - Date.now()))).unref(),
+            ),
+          ]);
+        }
+        // 超时僵尸：已从 inFlight 摘掉、但 handler 仍在后台跑。给 2s grace 让它们收敛，
+        // 收不回就 warn 后继续关库 —— 迟到写入会撞 "database is not open"（job-runner 里
+        // 已被 catch 成 warn），但不能让停机无限等一个挂死 handler。
         if (jobRunner.zombies.size > 0) {
+          const names = [...jobRunner.zombies.keys()].join(", ");
           logger.warn(
-            `仍有 ${jobRunner.zombies.size} 个超时任务未收敛（${[...jobRunner.zombies.keys()].join(", ")}），继续关库`,
+            `停机时仍有 ${jobRunner.zombies.size} 个超时任务在后台运行（${names}），最多再等 2s`,
+          );
+          await Promise.race([
+            Promise.allSettled([...jobRunner.zombies.values()]),
+            // 这里**不能** unref：停机时事件循环很可能只剩这一个 handle，unref 后这个
+            // race 可能永远不 resolve，后面的 cancelPendingDrain/db.close() 就都被跳过
+            new Promise<void>((resolve) => setTimeout(resolve, 2000)),
+          ]);
+          if (jobRunner.zombies.size > 0) {
+            logger.warn(
+              `仍有 ${jobRunner.zombies.size} 个超时任务未收敛（${[...jobRunner.zombies.keys()].join(", ")}），继续关库`,
+            );
+          }
+        }
+        // 主动关掉每个活跃 MCP 会话的独立 GET SSE 流，避免长连接或后续等待期间拖住停机
+        for (const session of sessions.values()) {
+          session.transport.closeStandaloneSSEStream();
+        }
+        // 在途 HTTP/MCP 请求：写工具可能正在处理（甚至正在 await 外部服务），直接
+        // db.close() 会让客户端 500、重试还可能重复写。给一个有界等待（8s），收不回的
+        // 长连接由后面的 closeAllConnections 强制收敛，只 warn 不阻塞停机。
+        const leftHttp = await inFlightHttp.waitForIdle(HTTP_SHUTDOWN_WAIT_MS);
+        if (leftHttp > 0) {
+          logger.warn(
+            `停机时仍有 ${leftHttp} 个在途 HTTP/MCP 请求未收敛（最多等 ${HTTP_SHUTDOWN_WAIT_MS}ms），继续关库`,
           );
         }
+        // job 可能刚刚通过 publish 排了一个 100ms drain；在关库前把它取消掉。
+        // 已落库但未投出的行留着，下次启动会由 outbox 继续投递（不丢）。
+        cancelPendingDrain();
+        // 在途的 outbox 投递也有 10s 级网络超时：不等它收敛就会在关库后继续写。
+        // 与 onStart 一样给个上界，避免停机被长时间拖住（没有在途投递时 waitForDrain 立即返回）。
+        const drainGraceMs = 10_000;
+        await Promise.race([
+          waitForDrain(),
+          new Promise<void>((resolve) => setTimeout(resolve, drainGraceMs).unref()),
+        ]);
+        // onStart 理论上也可能发布；关库前再清一次可能新排的 drain（未投出的行留待下次启动）。
+        cancelPendingDrain();
+        for (const [id, session] of [...sessions]) dropSession(id, session);
+        httpServer.closeAllConnections();
+        await serverClosed;
+        setQweatherUsageSink(null);
+        db.close();
+      } finally {
+        // 无论收尾是否失败都要摘掉信号监听：否则同进程内多次 startDaemon/stop
+        // 会不断累积监听器（测试里尤其明显）。
+        lock.release();
+        process.off("SIGINT", onSigint);
+        process.off("SIGTERM", onSigterm);
       }
-      // 在途 HTTP/MCP 请求：写工具可能正在处理（甚至正在 await 外部服务），直接
-      // db.close() 会让客户端 500、重试还可能重复写。给一个有界等待（3s），收不回的
-      // 长连接由后面的 closeAllConnections 强制收敛，只 warn 不阻塞停机。
-      const leftHttp = await inFlightHttp.waitForIdle(HTTP_SHUTDOWN_WAIT_MS);
-      if (leftHttp > 0) {
-        logger.warn(
-          `停机时仍有 ${leftHttp} 个在途 HTTP/MCP 请求未收敛（最多等 ${HTTP_SHUTDOWN_WAIT_MS}ms），继续关库`,
-        );
-      }
-      // job 可能刚刚通过 publish 排了一个 100ms drain；在关库前把它取消掉。
-      // 已落库但未投出的行留着，下次启动会由 outbox 继续投递（不丢）。
-      cancelPendingDrain();
-      // 在途的 outbox 投递也有 10s 级网络超时：不等它收敛就会在关库后继续写。
-      // 与 onStart 一样给个上界，避免停机被长时间拖住（没有在途投递时 waitForDrain 立即返回）。
-      const drainGraceMs = 10_000;
-      await Promise.race([
-        waitForDrain(),
-        new Promise<void>((resolve) => setTimeout(resolve, drainGraceMs).unref()),
-      ]);
-      // onStart 理论上也可能发布；关库前再清一次可能新排的 drain（未投出的行留待下次启动）。
-      cancelPendingDrain();
-      for (const [id, session] of [...sessions]) dropSession(id, session);
-      httpServer.closeAllConnections();
-      await serverClosed;
-      db.close();
-    } finally {
-      // 无论收尾是否失败都要摘掉信号监听：否则同进程内多次 startDaemon/stop
-      // 会不断累积监听器（测试里尤其明显）。
-      lock.release();
-      process.off("SIGINT", onSigint);
-      process.off("SIGTERM", onSigterm);
-    }
+    })();
+    return stopPromise;
   };
 
+  let shuttingDown = false;
   const shutdown = (signal: string): void => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    process.off("SIGINT", onSigint);
+    process.off("SIGTERM", onSigterm);
     logger.info(`收到 ${signal}，正在关闭…`);
     // stop() 里 db.close() 等步骤失败会 reject：必须接住，否则变成 unhandled rejection
     // 且进程按退出码 0 结束（丢掉了"关库失败"这个信号）。
@@ -797,9 +843,9 @@ export async function startDaemon(env: NodeJS.ProcessEnv = process.env): Promise
         logger.error(`关闭失败: ${errorMessage(e)}`);
         process.exit(1);
       });
-    // 兜底硬退：必须大于 stop() 内部的等待上界（job ≤10s + drain ≤10s + onStart ≤3s + 其余收尾），
+    // 兜底硬退：必须大于 stop() 内部的等待上界（onStart ≤3s + job ≤10s + zombies ≤2s + http ≤8s + drain ≤10s = 33s），
     // 否则在途投递/job 的收敛等待会被这里提前打断，db.close() 也不会执行。
-    setTimeout(() => process.exit(0), 30_000).unref();
+    setTimeout(() => process.exit(1), 45_000).unref();
   };
   const onSigint = (): void => shutdown("SIGINT");
   const onSigterm = (): void => shutdown("SIGTERM");

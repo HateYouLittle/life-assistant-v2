@@ -553,4 +553,68 @@ describe("双层限流与鉴权失败日志", () => {
     assert.ok(mismatch.includes(sessionId), "真实会话 id 应保留可读");
     assert.ok(mismatch.length < 400, `日志长度受限：${mismatch.length}`);
   });
+
+  it("跨 Profile 复用到 403 计入 auth_forbidden_total 且带安全响应头", async () => {
+    const { counterValue, resetCountersForTests } = await import("../src/core/metrics.js");
+    const bestieToken = "b".repeat(64);
+    const defaultToken = "d".repeat(64);
+    const harness = await startHarness({
+      PROFILE_TOKENS_JSON: JSON.stringify({ bestie: bestieToken, default: defaultToken }),
+    });
+    try {
+      resetCountersForTests();
+      const init = await fetch(`http://127.0.0.1:${harness.port}/mcp`, {
+        method: "POST",
+        headers: { ...headers(undefined, false), Authorization: `Bearer ${bestieToken}` },
+        body: JSON.stringify(INIT),
+      });
+      const sessionId = await sessionOf(init);
+      const cross = await fetch(`http://127.0.0.1:${harness.port}/mcp`, {
+        method: "POST",
+        headers: { ...headers(sessionId, false), Authorization: `Bearer ${defaultToken}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list" }),
+      });
+      assert.equal(cross.status, 403);
+      assert.equal(cross.headers.get("x-content-type-options"), "nosniff");
+      assert.equal(cross.headers.get("cache-control"), "no-store");
+      await cross.text();
+      assert.equal(counterValue("auth_forbidden_total"), 1);
+      assert.equal(counterValue("auth_failed_total"), 0);
+    } finally {
+      await harness.close();
+    }
+  });
+
+  it("IP 桶被限流拒绝时不消耗 token 桶配额", async () => {
+    const harness = await startHarness({ RATE_LIMIT_PER_MINUTE: "2", TRUST_PROXY: "1" });
+    try {
+      // 从 IP 1.1.1.1 用匿名请求打满 IP 桶
+      for (let i = 0; i < 2; i += 1) {
+        const r = await fetch(`http://127.0.0.1:${harness.port}/api/status`, {
+          headers: { "X-Forwarded-For": "1.1.1.1" },
+        });
+        assert.equal(r.status, 401);
+        await r.text();
+      }
+      // IP 1.1.1.1 第 3 次带合法 token → 被 IP 桶拒绝（429），不应扣减 token 桶
+      const blocked = await fetch(`http://127.0.0.1:${harness.port}/api/status`, {
+        headers: { "X-Forwarded-For": "1.1.1.1", Authorization: `Bearer ${TOKEN}` },
+      });
+      assert.equal(blocked.status, 429);
+      assert.equal(blocked.headers.get("x-content-type-options"), "nosniff");
+      assert.equal(blocked.headers.get("cache-control"), "no-store");
+      await blocked.text();
+
+      // 同一 token 从新 IP 2.2.2.2 仍应有完整的 2 次配额
+      for (let i = 0; i < 2; i += 1) {
+        const okRes = await fetch(`http://127.0.0.1:${harness.port}/api/status`, {
+          headers: { "X-Forwarded-For": "2.2.2.2", Authorization: `Bearer ${TOKEN}` },
+        });
+        assert.equal(okRes.status, 200, `第 ${i + 1} 次不应被 1.1.1.1 的拒绝扣光 token 桶`);
+        await okRes.text();
+      }
+    } finally {
+      await harness.close();
+    }
+  });
 });
