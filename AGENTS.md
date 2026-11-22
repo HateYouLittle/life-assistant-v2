@@ -11,7 +11,7 @@ outbox 主动推送 + 状态页，共用一个 SQLite 文件。
 ```bash
 npm install
 cp .env.example .env               # DATA_DIR 必须是绝对路径
-npm run typecheck                  # 对 src 和 tests 分别跑 tsc（两个配置）
+npm run typecheck                  # 跑 3 个配置：tsconfig.json、tsconfig.test.json 与 src/server/assets/tsconfig.status.json
 npm run lint                       # Biome，error 级诊断会让命令失败
 npm run format:check
 npm test                           # node:test + tsx 跑 tests/**/*.test.ts
@@ -34,7 +34,7 @@ CI（`.github/workflows/ci.yml`）在 Node 22.16.0、22 与 24 上按此顺序�
 
 ## 架构
 
-- `src/core/` 是框架层：database/fingerprint/registry/action-tool/jobs/lock/security/auth/http/
+- `src/core/` 是框架层：database/fingerprint/registry/action-tool/jobs/job-runner/inflight/lock/security/auth/http/
   logger/logrotate/settings/notify/notify-prefs/channels/render/qweather/qweather-jwt/holiday/recurrence/
   retention/backup/ratelimit/metrics。`src/modules/`
   （weather/holiday/schedule/bookkeeping/bills/notify/maintenance）通过 `src/modules/index.ts` 的
@@ -43,14 +43,16 @@ CI（`.github/workflows/ci.yml`）在 Node 22.16.0、22 与 24 上按此顺序�
 - `src/core/ratelimit.ts`：`FixedWindowLimiter` 双层固定窗口 —— 每个请求按来源 IP 计一层，
   凭据校验通过且带 Bearer 时再按 token 指纹计一层（无效/缺失凭据只落 IP 桶，轮换伪 token
   不能换桶绕过）；桶数有硬上限（默认 10_000，满时淘汰最旧）。`clientAddress`/`envClientAddress`
-  统一地址口径（只有 `TRUST_PROXY=1` 才采信 `X-Forwarded-For`）。
+  统一地址口径（仅当 `TRUST_PROXY=1` 且 socket 对端为回环或私网/局域网地址时才采信 `X-Forwarded-For`，
+  取最右侧非私网 IP）。
   `src/core/metrics.ts`：进程内计数器（`auth_failed_total` / `auth_forbidden_total` / `rate_limited_total`）。
   `src/server/ops.ts`（`/metrics` + `/readyz`）是独立子应用，由 `createHttpHandler` 挂到
   同一个 Hono 上（共享 Host/Origin 守卫与限流）；`src/server/budget.ts` 是预算看板的纯函数层。
 - `src/core/jobs.ts`：`job_runs` 运行记录（running→ok/failed/skipped）、`CATCHUP_POLICY`
   启动补发白名单、`previousFireTime`（自写 cron 反向求值：支持 `*`、单值、逗号列表、
-  `a-b` 范围与 `a-b/n` 步长（步长按 node-cron「展开后取模」语义）；星期 `7` 只允许单值/
-  单值列表，含 `7` 的范围/步长与「列表+步长混用」等特殊写法保守放弃；日与月必须为 `*`）、
+  `a-b` 范围与 `a-b/n` 步长（步长按 node-cron「展开后取模」语义；单个 `/` 的列表+步长按 node-cron
+  语义支持，多个 `/` 保守跳过）；星期 `7` 只允许单值/单值列表，含 `7` 的范围/步长保守放弃；
+  日与月必须为 `*`）、
   `runStartupCatchups`（补发时把
   「原定触发时刻」传给 handler，供早报/晚报/调休提醒按该时刻取业务日期）；daemon 在 listen
   之后非阻塞调用，停机时与 onStart 一起收敛。
@@ -91,8 +93,7 @@ CI（`.github/workflows/ci.yml`）在 Node 22.16.0、22 与 24 上按此顺序�
   v5 新增 `audit_log` 表（历史写接口审计；写入方与 `/api/audit` 均已移除）与 `meta.schema_fingerprint`
   （结构指纹：`db:fingerprint` CLI/doctor 可查；启动时对比并更新，漂移会 warn）。
   v6 新增 `recurring_bills` 周期账模板表（到期提醒复用一条 `schedules` 循环待办，
-  `bill pay` 一步完成并入账、按同一期幂等；删日程时 `schedule_id` 置 NULL、模板保留；
-  `bill` 尚未迁 `defineActionTool`，只复用 `findUnknownField` + 共享文案）。
+  `bill pay` 一步完成并入账、按同一期幂等；删日程时 `schedule_id` 置 NULL、模板保留）。
   注意 `audit_log` **既没有写入方也没有读取接口**：原 `/api/quick/*` 与 `/a/*` 签名链接于 2026-11-04
   移除，`src/core/audit.ts`（recordAudit/listAudit）与 `GET /api/audit` 于 2026-11-19 删除；
   表与存量行按附加式迁移保留，保留策略仍按 180 天清旧行。写类工具用 `client_token` 幂等，
@@ -130,7 +131,7 @@ CI（`.github/workflows/ci.yml`）在 Node 22.16.0、22 与 24 上按此顺序�
 
 - ESM（`"type": "module"`、NodeNext）：相对 import **必须**带 `.js` 后缀，即使在 `.ts`
   源码里；纯类型 import 用 `import type`（开启了 `verbatimModuleSyntax`）。
-- Biome 2.x：2 空格缩进、100 列。`noExplicitAny`、`noNonNullAssertion` 为 error；
+- Biome 2.x：2 空格缩进、100 列；覆盖 `src/**`、`tests/**`、`scripts/**`（见 `package.json` 的 lint/format 脚本；`biome.json` 的 `files.includes` 也应同步）。`noExplicitAny`、`noNonNullAssertion` 为 error；
   命令只对 error 级诊断失败（未启用 `--error-on-warnings`，warn 级不会让命令失败）。
 - 工具输出与 `SKILL.md` 用中文（输出键如 `标题`/`类型`/`状态`）。新增工具输出保持中文，
   并与既有形状一致。
@@ -165,8 +166,8 @@ CI（`.github/workflows/ci.yml`）在 Node 22.16.0、22 与 24 上按此顺序�
 - 启动补发只覆盖 `CATCHUP_POLICY` 白名单内的 job，且只补最近一次；cron **环境变量必须恰好
   5 段**（不支持秒字段，否则补发反向求值永远失败、停机后静默不补发；配置层直接拒绝）；
   cron 的日与月字段必须为 `*`；分钟/小时/星期支持 `*`、单值、逗号列表、`a-b` 范围与 `a-b/n` 步长（步长按
-  node-cron 展开后取模语义），星期 `7` 只允许单值/单值列表，含 `7` 的范围/步长与特殊写法
-  保守不反查。补发会把「原定触发时刻」
+  node-cron 展开后取模语义；单个 `/` 的列表+步长同样按此支持，多个 `/` 保守不反查），星期 `7`
+  只允许单值/单值列表，含 `7` 的范围/步长保守不反查。补发会把「原定触发时刻」
   传给 handler。新增「每天必须发生一次」的任务时记得加进策略表；`tests/jobs.test.ts`
   会校验键名必须对应真实注册的 `module.job`。
   **错过触发回放**（P2-14）：同步长任务阻塞事件循环跨过整分钟时，`CATCHUP_POLICY` 白名单内的
@@ -179,8 +180,9 @@ CI（`.github/workflows/ci.yml`）在 Node 22.16.0、22 与 24 上按此顺序�
   通知/投递）；身份由 `resolveIdentity` 反查（**绝不读 `X-Hermes-Profile`**）；
   `/mcp` 两者都认，但 Profile token 强绑定自己的 Profile，会话与 token 不一致 → 403；
   `/metrics` 只认 master；`/readyz`、`/healthz` 无需凭据。新增接口时先想清楚属于哪一档、按什么身份过滤。
-- **限流豁免**：`/healthz` 与 `/readyz` 不参与限流（外部监控高频轮询会被 429 误判）；
+- **限流豁免与代理地址**：`/healthz` 与 `/readyz` 不参与限流（外部监控高频轮询会被 429 误判）；
   `/metrics` 与业务接口一样受限流。`RATE_LIMIT_PER_MINUTE=0` 时整体关闭限流（仅本地调试）。
+  `TRUST_PROXY=1` 仅在 socket 对端为回环/私网地址时采信 `X-Forwarded-For`，并取最右侧非私网 IP。
   改 `createHttpHandler` 的豁免名单要同步 `docs/remote-access.md`。
 - 定时任务有看门狗（`JOB_TIMEOUT_MINUTES`，默认 15 分钟，0 或负数关闭）：handler 挂死会记 `failed`
   并释放互斥；但 JS 无法取消 handler，它会进 `JobRunner.zombies` 继续在后台跑——**僵尸收敛前同名
@@ -201,7 +203,8 @@ CI（`.github/workflows/ci.yml`）在 Node 22.16.0、22 与 24 上按此顺序�
 - **停机收敛**：`stop()` 先 `inFlightHttp.close()` 拒绝新请求（keep-alive 上的新请求回 503），
   再依次等 onStart / job / 僵尸 / **在途 HTTP/MCP 请求（8s 上界）** / drain，最后才 `db.close()`。
   `src/core/inflight.ts` 是这套在途追踪的纯逻辑（begin/waitForIdle/close），可单测；
-  MCP 请求按 handler Promise 追踪（工具执行本身），**SSE 长连接不参与计数** —— 否则每次停机
+  MCP 请求按 handler Promise 追踪（工具执行本身），**`GET /mcp` 独立 SSE 长连接不进入 `inFlightHttp`**，
+  停机时先通过 `closeStandaloneSSEStream()` 主动关闭，再调用 `waitForIdle` —— 否则每次停机
   都会被挂着的 SSE 白等满上界。
 - `/readyz` 结论缓存 1s（`createOpsApp` 的 `readyzCacheMs`）：无鉴权且豁免限流，每次请求都
   `BEGIN IMMEDIATE` + 多条查询会被高频轮询占满事件循环。它是**秒级近似探针**（含 503→200
@@ -239,9 +242,9 @@ CI（`.github/workflows/ci.yml`）在 Node 22.16.0、22 与 24 上按此顺序�
   未 `ready` 一律返回 `unknown` 并**暂停物化**（`holidayYearsNeedingData` 是「所需年度」的唯一来源，
   物化暂停时只登记**真正缺失**的年份，否则会去补已 ready 的年份导致永久暂停）；数据到达后
   `recheckCrossYearOccurrences` 复核该窗口 pending 行（误判作废、漏掉的回退重物化，每进程每个
-  下一年度一次）。已知残留：`holiday {view:"month"}` 的未知文案仍只判「月份所属年份」，
-  12 月的跨年几天可能少列而不报未知（下轮候选）。
-- **工具参数契约**（P2-20 / P2-21）：8 个 action 参数化工具的规范参数名是 `action`，`view` 是兼容
+  下一年度一次）。`holiday {view:"month"}` 已通过 `monthMissingYears`（基于 `holidayYearsNeedingData`）
+  覆盖月度所需跨年年度（含 `rows.length > 0` 时的部分跨年缺失提示）。
+- **工具参数契约**（P2-20 / P2-21）：7 个 action 参数化工具（`air_quality` 仅收 `city`、无 `action`）的规范参数名是 `action`，其中 `weather`/`holiday` 保留 `view` 兼容
   别名（两者都传且冲突要明确报错）；`air_quality` 与 `weather {action:"air"}` 共用同一个 `airView()`。
   与当前 action 无关的字段**显式拒绝**（`未知字段: X（action=Y 不接受）`，bookkeeping 与 notify
   两侧逐字一致），不再静默忽略；两条既有更具体文案（export 的 from/to、update 的 ledger_id）保留。
@@ -249,7 +252,7 @@ CI（`.github/workflows/ci.yml`）在 Node 22.16.0、22 与 24 上按此顺序�
   group, handler } } })`：action/view 别名与冲突、未知 action、未知字段、必填校验与 action 枚举
   都由它生成，文案只在该文件定义（`unknownFieldMessage` / `unknownActionMessage`），模块里不得再
   手写这些字面量。weather/holiday 开 `viewAlias` 且不设 `fields`（不做未知字段校验，保持现状）；
-  bookkeeping/notify/schedule 设 `fields`。bills 暂未迁移，只复用 `findUnknownField` + 共享文案。
+  bookkeeping/notify/schedule/bills 设 `fields`（`bills` 现已迁至 `defineActionTool`）。
   **未知字段能到 handler 的前提**：`registry.invokeTool` 与 MCP 的 `registerTool` 都必须用
   `z.object(shape).passthrough()`。zod 默认 strip 会在校验阶段把多余键吃掉，白名单就成了死代码
   （2026-11-04 实测：MCP 与 invokeTool 两条路径都吃掉，只有直接调 handler 的测试能过）。

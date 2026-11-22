@@ -1,6 +1,6 @@
 # 路线图与进度
 
-> 当前版本 **v2.0.0**（tag `v2.0.0`）· 数据库 **schema v6** · 最后更新 **2026-11-19**
+> 当前版本 **v2.0.0**（tag `v2.0.0`）· 数据库 **schema v6** · 最后更新 **2026-11-21**
 >
 > 口径：以已合入 `main` 的实现为准。完成一项就勾选、补 commit 与落点，并更新顶部「最后更新」。
 > 详细分析与逐项证据（真实库采样、file:line）见 `~/workspace/tasks/life-assistant-review-2026-10/feature-proposal-2026-10-20.md`
@@ -38,7 +38,7 @@ CI 在 Node 22.16.0 / 22 / 24 三档矩阵全绿（`.github/workflows/ci.yml`）
 
 > 决策（2026-10-20）：服务只跑局域网，公网入口由 **NAS 上的 Lucky 反向代理**（TLS 终止、DDNS、路径控制）；
 > daemon 绑 `0.0.0.0` + `WEB_API_TOKEN` + `REQUIRE_AUTH`，Mac 不做公网直连、不装证书。
-> 手机端（OPPO/ColorOS）用 **`/quick` PWA**（主路径）+ **HTTP Shortcuts**（一键直达）+ 小布指令/NFC（触发器）。
+> 历史手机快捷入口（`/quick` PWA + HTTP Shortcuts）已于 2026-11-04 裁剪下线（见下文）。
 > 施工清单、Lucky 配置要点与安全门槛见 [docs/remote-access.md](docs/remote-access.md)。
 
 **前置（阻塞手机端与 ICS）**
@@ -51,10 +51,10 @@ CI 在 Node 22.16.0 / 22 / 24 三档矩阵全绿（`.github/workflows/ci.yml`）
 
 ~~1. **通知通道/偏好/聚合/受众** ✅（2026-10-20，`2cc2f5b` + `7161c01`）：Bark + ntfy + Telegram + SMTP + OpenClaw 通道（`openclaw`，2026-10-25，`033acc9` + `20f421c`；支持映射式与 `/hooks/agent` 直连；2026-10-31 增加共享 Gateway 的 `OPENCLAW_PROFILE_TARGETS_JSON` 目标绑定、直连参数校验、409 可重试与 `waitForCompletion` 送达确认）、按 kind 的 `notify_prefs`（默认逐笔回执不推）、家庭账本回执只发记账人、每晚 21:30 记账摘要、`notify prefs|test`。仍待办：按通道渲染格式、聚合窗口（当前只支持「推/不推」）；SMTP 的 TLS 成功路径未自动化（需受信证书）。原计划：Bark / ntfy / SMTP 邮件 + 按 `kind` 偏好、回执聚合、家庭级去重~~（2026-11-04 裁剪，见下）
    （当前 172 条记账回执按 Profile 各发一遍，是最大噪声源）
-~~2. **写 API + 手机快捷入口** ✅（2026-10-20，`ecd18b3`）：`POST /api/quick/expenses|schedules`（复用 `request_id` 幂等）+ `GET /api/quick/bootstrap` + `/quick` PWA（记账/提醒、token 引导、预填参数）；HTTP Shortcuts 可直接导入 [docs/http-shortcuts.json](docs/http-shortcuts.json)（说明见 [docs/http-shortcuts.md](docs/http-shortcuts.md)），小布指令/NFC 用法见 [docs/quick-entry.md](docs/quick-entry.md)。~~（2026-11-04 裁剪，见下）
+~~2. **写 API + 手机快捷入口** ✅（2026-10-20，`ecd18b3`）：曾包含 `POST /api/quick/expenses|schedules`（复用 `request_id` 幂等）+ `GET /api/quick/bootstrap` + `/quick` PWA（记账/提醒、token 引导、预填参数）以及 HTTP Shortcuts / 小布指令导入文档。~~（2026-11-04 裁剪，上述接口、页面与对应文档已一并删除，见下）
    目标：从打开对话降到点一下 / 两下。
 ~~3. **ICS 日历订阅** ✅（2026-10-20，`ecd18b3`）：`GET /calendar.ics` 签名 URL（HMAC + 有效期，只读单个 Profile）、`npm run calendar:url` 生成；未做 RFC 5545 的 75 octet 行折叠。~~（2026-11-04 裁剪，见下）
-4. **per-profile token + 看板可见性** ✅（2026-10-20，`4bfce42` + `0cfa390`）：`PROFILE_TOKENS_JSON` + `/mcp` 强绑定 + `/api/quick/*` + 看板 `/api/*` 按 Profile 过滤（profile=自己的日程/通知 + 家庭/本人个人账本；master=家庭看板），`/api/status` 返回 `identity` 供页面显示身份。
+4. **per-profile token + 看板可见性** ✅（2026-10-20，`4bfce42` + `0cfa390`）：`PROFILE_TOKENS_JSON` + `/mcp` 强绑定 + 看板 `/api/*` 按 Profile 过滤（profile=自己的日程/通知 + 家庭/本人个人账本；master=家庭看板），`/api/status` 返回 `identity` 供页面显示身份（同期覆盖的 `/api/quick/*` 已于 2026-11-04 移除）。
 ~~5. **预算看板/趋势/引导 + 可执行月报 + 周日周报** ✅（2026-10-20，`2b8349e`）：状态页预算卡片（`/api/budget`，进度条 + 未设/超支/花速过快/正常四类可执行建议）、周报 job `bookkeeping.weekly_report`（周日 20:00，分类 top5/最大单笔/环比/预算剩余）；月报已有预算对照行。趋势图未做（需要历史曲线再引入）。~~（2026-11-04 裁剪，见下）
 6. **分类字典/别名、CSV 公式注入修复、明细分页** ✅（2026-10-20，`88ed2b7`）：`expense categories|category_alias`、`expense add/update` 别名归一（大小写/空白折叠，不改历史）、`expenseCsv` 文本列防公式注入、`expense list` 与 `/api/expenses|deliveries` 支持 `offset` + 看板「加载更多」（OFFSET 游标，翻页期间数据变化可能重复/漏行，数据量大再换 keyset）。
 7. **可观测性** ✅（2026-10-20，`ecd18b3` + `589a87d`）：`/metrics` + `/readyz`（鉴权/限流计数器、投递状态、outbox 排队、job 最近成功、备份年龄、DB/WAL、QWeather 用量）；`notify test/history/retry`（历史分页、失败投递手动重试）；日志本地时间戳 + `maintenance.log_rotate`（每日 04:55 copytruncate，`LOG_DIR`/`LOG_MAX_MB`/`LOG_KEEP`）。
@@ -100,11 +100,11 @@ CI 在 Node 22.16.0 / 22 / 24 三档矩阵全绿（`.github/workflows/ci.yml`）
 | **删除审计死代码**：`src/core/audit.ts`（`recordAudit`/`listAudit`/`auditTokenUsed`）与 `GET /api/audit` 一并移除，`tests/audit.test.ts` 收敛为只验证 v4→v5 迁移契约的 `tests/audit-schema.test.ts`；表、存量行与保留策略保留 | `src/core/audit.ts`（删）、`src/server/status.ts`、`tests/audit-schema.test.ts` |
 | **文档纠偏**：状态页备份卡片（已做）、audit 保留策略（已做）、通知形态（已改为 1–4 行纯文本）、`/api/audit` 移除 | `README.md`、`AGENTS.md`、本文件、`docs/remote-access.md` |
 | **首个版本 tag `v2.0.0`**（此前无任何 tag，「当前版本」只能靠 README 自述） | git tag |
-| **技能安装副本去分叉**：通用内容回灌 `skill/SKILL.md`；站点/个人差异拆到 gitignore 的 `skill/overlays/<profile>.md`（含推送目标、个人记账约定等不进公开仓库）；新增 `npm run skill:check`（漂移检测）与 `skill:sync`（重建安装副本） | `skill/SKILL.md`、`skill/overlays/`、`scripts/skill-sync.mjs`、`package.json` |
+| **技能安装副本去分叉**：通用内容回灌 `skill/SKILL.md`；站点/个人差异拆到仓库外的 `~/.hermes/skill-overlays/<profile>.md`（含推送目标、个人记账约定等不进公开仓库）；新增 `npm run skill:check`（漂移检测）与 `skill:sync`（重建安装副本） | `skill/SKILL.md`、`scripts/skill-sync.mjs`、`package.json` |
 | **公网入口退役**：2026-11-19 实测 Mac+Lucky 时代的公网入口全路径返回 Lucky 404（LAN 直连 200）；2026-11-20 主实例迁到 VPS 且只绑 `127.0.0.1`，该入口不再适用，`docs/remote-access.md` 标记为**历史方案/备选** | `docs/remote-access.md`、`README.md` |
 | **部署迁移复核**：VPS 上 `npm run build`、重启 `life-assistant.service`、`/healthz` 与 `doctor --live` 复验；库内已无过期一次性待办（新逻辑上线后自动收尾） | VPS 部署（不入库） |
 
-## 阶段三：新领域 —— 🔲 未开始（6–12 周）
+## 阶段三：新领域 —— 🚧 进行中（6–12 周）
 
 1. 周期账 / 订阅提醒 ✅（2026-11-04，`6a7d9a2`，schema v6）：`bill` 工具（`add`/`list`/`update`/`pause`/`resume`/`pay`）+ `recurring_bills` 模板；到期复用 schedule 物化与提醒链路（按日号锚定，31 日模板在小月取当月最后一天），`bill pay` 一步完成提醒并入账、同一期幂等。截至 2026-11-12 库内尚无模板数据，功能可用但未被使用。
 2. 家庭共享日程 / 清单（需先完成阶段二的身份与可见性）

@@ -81,7 +81,7 @@ read_when:
 - 被问到出处先查库，只读不写：
 
 ```bash
-cd ~/workspace/projects/life-assistant && DB=data/life-assistant.db
+DB="${DATA_DIR:?请设 DATA_DIR}/life-assistant.db"
 # 有 sqlite3 CLI 时：
 sqlite3 -header -column "$DB" "SELECT id,profile_id,title,note,kind,start_date,time,status,created_at FROM schedules WHERE title LIKE '%关键词%' OR note LIKE '%关键词%';"
 sqlite3 -header -column "$DB" "SELECT schedule_id,occurrence_key,event_at,due_at,status FROM occurrences WHERE event_at >= '<近 14 天>' ORDER BY event_at LIMIT 20;"
@@ -108,18 +108,18 @@ node -e 'const {DatabaseSync}=require("node:sqlite");const db=new DatabaseSync(p
 - `已处理` → 之前已经标记过了。
 - `未找到` → **先分两种**，别默认当成「没这件事」：
   - 那天确实没这回事 → 如实说没找到，可以问要不要新建，但不要擅自 `add`。
-  - 隔天才补回执 → 那次发生早被 tick 自动作废成 `cancelled`（循环待办按**次**作废、一次性待办整条作废，见 `expireStaleRecurringTodos` / `expireStaleOnceTodos`），工具不再接受勾选。不要重建成新日程（会变成两条），直接改库补记，改完把「改了几行 + 复核结果」告诉用户，**别说成是工具勾的**：
+  - 隔天才补回执 → 那次发生早被 tick 自动作废成 `cancelled`（循环待办按**次**作废、一次性待办整条作废，见 `expireStaleRecurringTodos` / `expireStaleOnceTodos`），工具不再接受勾选。**周期账提醒（`bill`）** 不要手工改库，直接走 `bill {action:"pay", id, date:"YYYY-MM-DD"}` 补入账并完成该期；普通待办则不要重建成新日程（会变成两条），改库补记时加 `.timeout 5000` 并注意 daemon 为单写者且会绕过业务钩子，改完把「改了几行 + 复核结果」告诉用户，**别说成是工具勾的**：
 
 ```bash
-cd ~/workspace/projects/life-assistant && DB=data/life-assistant.db
+DB="${DATA_DIR:?请设 DATA_DIR}/life-assistant.db"
 # 1) 先按日期找到 schedule_id 与当前状态（没装 sqlite3 的机器用上面「核实来源」里的 node 写法）
-sqlite3 -header -column "$DB" "SELECT schedule_id,occurrence_key,status FROM occurrences WHERE occurrence_key LIKE '2026-11-18%' ORDER BY occurrence_key;"
+sqlite3 -header -column -cmd ".timeout 5000" "$DB" "SELECT schedule_id,occurrence_key,status FROM occurrences WHERE occurrence_key LIKE '2026-11-18%' ORDER BY occurrence_key;"
 # 2) 把那天作废的行补成 done（循环系列只动那几次，不碰其余发生）
-sqlite3 "$DB" "UPDATE occurrences SET status='done' WHERE schedule_id='<id>' AND occurrence_key LIKE '<那天>%' AND status='cancelled'; SELECT changes();"
+sqlite3 -cmd ".timeout 5000" "$DB" "UPDATE occurrences SET status='done' WHERE schedule_id='<id>' AND occurrence_key LIKE '<那天>%' AND status='cancelled'; SELECT changes();"
 ```
 
   一次性待办还要把 `schedules` 那行的 `status` 从 `cancelled` 改成 `done`（它已无后续发生）。
-  改库前先确认没有别的写操作正在跑；改完紧接一条只读查询复核，别只信 `SELECT changes()`。
+  改库前先确认没有别的写操作正在跑（最好停服或确认无定时任务写库冲突）；改完紧接一条只读查询复核，别只信 `SELECT changes()`。
 
 「推迟半小时 / 晚点提醒」→ 用同一个 `id` 调 `snooze {minutes:30}`；「这次不做了」→ `skip`。
 日常回执**永远不要**用 `all:true`，它会结束整个系列。
@@ -171,7 +171,7 @@ sqlite3 "$DB" "UPDATE occurrences SET status='done' WHERE schedule_id='<id>' AND
 
 ### 运维（改部署/改绑定后必做）
 
-- **改 `.env` 的 `HOST` 会连带打断 Hermes 自己的 MCP 桥**：Hermes 通过 stdio 壳（`dist/stdio.js`）连 daemon，壳按 `MCP_DAEMON_URL` 找它（新版缺省跟随 `HOST`）。绑到局域网 IP 时必须同步把 `MCP_DAEMON_URL` 改成同一地址；而且网关里的 stdio 子进程环境是**启动时固定**的 —— 改完不重启网关，所有工具都会报「daemon 不可达」。改完两边都要验：`curl http://<host>:<port>/readyz` 加一次真实工具调用。
+- **改 `.env` 的 `HOST` 会连带打断 Hermes 自己的 MCP 桥**：Hermes 通过 stdio 壳（`dist/stdio.js`）连 daemon，壳未显式设置 `MCP_DAEMON_URL` 时默认跟随 `HOST:PORT`（`0.0.0.0`/`::` 时用 `127.0.0.1`）；只有显式固定了 `MCP_DAEMON_URL` 时才需同步修改它。而且网关里的 stdio 子进程环境是**启动时固定**的 —— 改完不重启网关，所有工具都会报「daemon 不可达」。改完两边都要验：`curl http://<host>:<port>/readyz` 加一次真实工具调用。
 - 重建或换绑定后：`npm run build` 后重启对应服务 —— macOS 用
   `launchctl kickstart -k gui/$(id -u)/ai.life-assistant.daemon`（日志 `~/Library/Logs/life-assistant/`），
   Linux 用 `systemctl --user restart life-assistant`（日志 `journalctl --user -u life-assistant`）。
@@ -183,13 +183,9 @@ sqlite3 "$DB" "UPDATE occurrences SET status='done' WHERE schedule_id='<id>' AND
 
 - **部署形态**：仓库本身不假设跑在哪台机器（README 有 launchd 与 systemd 两种）；当前主实例、路径、绑定与是否绑公网**以本机 overlay 为准**，别拿旧机器的结论套新机器。
 - **反代只放行**（若该实例对外）：`/`（看板）、`/api/*`、`/readyz`、`/healthz`。`/mcp` 不对外（Streamable HTTP + SSE，要关响应缓冲并放大超时），Hermes 自己走内网/回环连；`/metrics` 只认 master token，默认不对外。
-- **已移除的公网路径**：`/quick`、`/api/quick/*`、`/calendar.ics`、`/a/<token>` 一键链接都已在 2026-11-04 删除。Lucky 里若还留着这些路径规则应一并删掉（否则只有 404 噪音）；推送里也不再带任何外链，`PUBLIC_BASE_URL` 已无代码读取（已从 `.env` 删除）。
-- **推送**：内置通道只有 `webhook` 与 `log`。Hermes 侧每个 profile 一条 webhook 路由，通常都开了 `mirror_to_session: true`（推送会同时写进对应会话）；改配置后网关自动重载，不用重启。具体投哪个平台/频道见本机 overlay。
-- **改投递目标**要同时改两处：① `~/.hermes/webhook_subscriptions.json` 的 `deliver`/`deliver_extra`（网关按文件 stat 热重载，改完立刻生效、**不用重启**）；② life-assistant `settings` 表里该 profile 的 `push_route.url`（每次发送读库，无缓存）。
-- **`/p/<profile>/` 路由是 fail-closed 的**：只能用该 profile 自己接入的平台适配器。把某条路由的 `deliver` 改成该 profile 没接入的平台会 502 `Platform <x> not connected`；要让它的通知去只有另一个 profile 接入的平台，得把路由换到裸路径（`/webhooks/<name>` + `profile: "<那个 profile>"`）并同步改 `push_route.url`。
-- **QQ 的 OpenID 按 App 隔离**：同一个用户在 A 号 bot 下的 ID 换到 B 号 bot 下就是无效值，推送会报
-  `[400] 请求的资源不存在(用户/群已注销)`。改投递目标前先确认目标 bot 的 AppID 与当前 chat_id 是否同一套；
-  拿新 ID 的办法：让用户在那个 bot 上发一句话，从网关日志 `routing key 'agent:main:qqbot:dm:<OPENID>'` 取。
-- **验证推送**：`notify {action:"test"}` 只验当前 profile 的链；另一条链用带 `X-Hub-Signature-256`（HMAC-SHA256，secret 见订阅文件）与 `X-GitHub-Event: life_assistant.reminder` 的 curl POST 打裸路由；日志看 `~/.hermes/logs/gateway.log` 的 `direct-deliver ... target=...`。
+- **已移除的公网路径**：`/quick`、`/api/quick/*`、`/calendar.ics`、`/a/<token>` 一键链接都已在 2026-11-04 删除。反代里若还留着这些路径规则应一并删掉（否则只有 404 噪音）；推送里也不再带任何外链，`PUBLIC_BASE_URL` 已无代码读取（已从 `.env` 删除）。
+- **推送**：内置通道只有 `webhook` 与 `log`。Hermes 侧可为各 profile 配置 webhook 路由（是否同步写进会话、投到哪个平台/频道、网关热重载细节及本机路由地址见本机 overlay）。
+- **改投递目标**：需同时确认网关/接收端路由配置与 life-assistant `settings` 表里该 profile 的 `push_route.url`（每次发送读库，无缓存）；不同平台适配器的隔离限制与本机路由规则见本机 overlay。
+- **验证推送**：`notify {action:"test"}` 只验当前 profile 的链；手工 curl 验证 webhook 端点需按 life-assistant 真实协议：`POST` JSON `{"event_type":"life_assistant.reminder","notification":{...}}`，附带 `X-Webhook-Timestamp`（Unix 秒）、`X-Webhook-Signature-V2`（`hex(HMAC-SHA256(secret, "${timestamp}.${body}"))`，secret 见 `PROFILE_ROUTE_SECRETS_JSON`）与 `X-Request-ID`；站点日志路径见本机 overlay。
 - **鉴权**：页面首次需 `?token=` 传一次（落 localStorage 后脱掉地址栏参数），之后靠它调 `/api/*`；master 与各 Profile token 都是完整凭据，换 `PROFILE_TOKENS_JSON` 后旧链接立即失效。
 - **数据**：`data/life-assistant.db`。`schedules` 存模板、`occurrences` 存每次发生；周期账 `recurring_bills` 只存模板，到期靠挂一条循环待办提醒，`bill pay` 一步完成并按同一期幂等；`audit_log` 是历史遗留表（无写入方、无读取接口），`schedule.add` 不记账。
