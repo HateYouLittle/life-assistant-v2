@@ -22,6 +22,8 @@ var delTotal = 0;
 var holYear = null;
 var drawerOpen = false;
 var drawerRender = null;
+var drawerReqId = 0;
+var drawerRawApi = false;
 var current = null;
 /* 未设预算的提示文案 BUDGET_UNSET_TIP 与 src/server/budget.ts 同源（由 page-script.ts 的前导注入） */
 
@@ -39,7 +41,7 @@ function api(path) {
 /* 备份文件大小：1.2 MB / 820 KB（不足 1 KB 也按 KB 显示，避免出现 0.0 MB） */
 function mbText(bytes) {
   var n = Number(bytes);
-  if (!isFinite(n) || n < 0) return '—';
+  if (!Number.isFinite(n) || n < 0) return '—';
   if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + ' MB';
   return Math.max(1, Math.round(n / 1024)) + ' KB';
 }
@@ -97,9 +99,11 @@ function render(s) {
     ' 月）全月 ' +
     yuan(exp.prev_month_cents) +
     ' · ' +
-    (diff >= 0
-      ? '本月已多出 <b>' + yuan(diff) + '</b>'
-      : '比上月少 <b class="down">' + yuan(-diff) + '</b>') +
+    (diff === 0
+      ? '与上月持平'
+      : diff > 0
+        ? '本月已多出 <b>' + yuan(diff) + '</b>'
+        : '比上月少 <b class="down">' + yuan(-diff) + '</b>') +
     ' · 共 ' +
     exp.count +
     ' 笔';
@@ -269,11 +273,12 @@ function render(s) {
         : bk.age_hours < 1
           ? '刚刚'
           : Math.round(bk.age_hours) + ' 小时前';
+    var canonicalCount = Math.max(0, bk.count - (bk.non_canonical || 0));
     el('backup-stats').innerHTML =
       '<div class="stat"><div class="n ' +
       (bk.stale ? 'warn' : 'ok') +
       '">' +
-      bk.count +
+      canonicalCount +
       '</div><div class="l">份备份</div></div>' +
       '<div class="stat"><div class="n ' +
       bkTrust[0] +
@@ -292,7 +297,9 @@ function render(s) {
         (bk.non_canonical > 0
           ? ' · <span class="warn">' + bk.non_canonical + ' 个非规范文件</span>'
           : '')
-      : '<span class="muted">还没有备份</span>';
+      : bk.non_canonical > 0
+        ? '还没有规范备份 · <span class="warn">' + bk.non_canonical + ' 个非规范文件</span>'
+        : '<span class="muted">还没有备份</span>';
   }
 
   el('ops').innerHTML =
@@ -347,7 +354,7 @@ function row(label, value) {
 function stampShort(iso) {
   if (!iso) return '—';
   var d = new Date(iso);
-  if (isNaN(d.getTime())) return String(iso).slice(0, 16).replace('T', ' ');
+  if (Number.isNaN(d.getTime())) return String(iso).slice(0, 16).replace('T', ' ');
   return (
     ('0' + (d.getMonth() + 1)).slice(-2) +
     '-' +
@@ -408,7 +415,7 @@ function budCatLevel(cat) {
 function renderBudget(budget) {
   var body = el('budget-body');
   if (!body) return;
-  var ledgers = (budget && budget.ledgers) || [];
+  var ledgers = budget?.ledgers || [];
   if (!ledgers.length) {
     body.innerHTML = '<div class="empty">还没有家庭账本</div>';
     return;
@@ -548,6 +555,8 @@ function refresh() {
 
 /* ── 抽屉 ── */
 function openDrawer(kind, title, renderFn) {
+  drawerReqId += 1;
+  drawerRawApi = false;
   drawerTitle.textContent = title;
   drawerSub.textContent = '';
   drawerBody.innerHTML = '<div class="spin">加载中…</div>';
@@ -560,6 +569,8 @@ function openDrawer(kind, title, renderFn) {
   renderFn();
 }
 function closeDrawer() {
+  drawerReqId += 1;
+  drawerRawApi = false;
   drawer.classList.remove('on');
   scrim.classList.remove('on');
   drawer.setAttribute('aria-hidden', 'true');
@@ -682,7 +693,7 @@ function loadMore(btn) {
   var raw = btn.getAttribute('data-next-offset');
   if (raw === null) return; // 「已全部加载」：没有下一页
   var offset = Number(raw);
-  if (!isFinite(offset) || offset <= 0) return;
+  if (!Number.isFinite(offset) || offset <= 0) return;
   // 续页参数由服务端的 next_offset 提供；limit 与首屏一致，否则页边界会错位
   var path =
     kind === 'expenses'
@@ -690,12 +701,15 @@ function loadMore(btn) {
       : '/api/deliveries?limit=60&offset=' + offset;
   btn.disabled = true;
   btn.textContent = '加载中…';
+  var reqId = drawerReqId;
   api(path)
     .then((d) => {
+      if (reqId !== drawerReqId) return;
       if (kind === 'expenses') {
         var fresh = d.entries || [];
         expEntries = expEntries.concat(fresh);
         expTotal = d.entries_total;
+        drawerSub.textContent = expTotal + ' 笔';
         var list = el('exp-entries');
         if (list) list.innerHTML += fresh.map(expenseRow).join('');
         var title = el('exp-entries-title');
@@ -705,6 +719,7 @@ function loadMore(btn) {
         var freshItems = d.items || [];
         delItems = delItems.concat(freshItems);
         delTotal = d.items_total;
+        drawerSub.textContent = delTotal + ' 条';
         var itemList = el('del-entries');
         if (itemList) itemList.innerHTML += freshItems.map(deliveryRow).join('');
         var itemTitle = el('del-entries-title');
@@ -713,6 +728,7 @@ function loadMore(btn) {
       }
     })
     .catch((e) => {
+      if (reqId !== drawerReqId) return;
       // 失败时保留当前页并恢复按钮：不能让一次网络抖动把已加载内容清空
       btn.disabled = false;
       if (kind === 'expenses') setMoreState(btn, true, Number(raw), expEntries.length, expTotal);
@@ -723,8 +739,17 @@ function loadMore(btn) {
 
 function openExpenses(month) {
   openDrawer('expenses', '支出明细', () => {
+    var reqId = ++drawerReqId;
     var query = '/api/expenses?limit=50' + (month ? '&month=' + encodeURIComponent(month) : '');
-    api(query).then(renderExpenses).catch(fail);
+    api(query)
+      .then((d) => {
+        if (reqId !== drawerReqId) return;
+        renderExpenses(d);
+      })
+      .catch((e) => {
+        if (reqId !== drawerReqId) return;
+        fail(e);
+      });
   });
 }
 function renderExpenses(d) {
@@ -734,6 +759,10 @@ function renderExpenses(d) {
   drawerSub.textContent = d.count + ' 笔';
   // biome-ignore format: tests/expense-export.test.ts 按单行文本断言导出按钮跟随所选月份
   var exportButton = '<button type="button" data-export="' + expMonth + '">导出 CSV</button>';
+  var exportHint =
+    current?.identity?.kind === 'profile'
+      ? '<span class="muted" style="font-size:11.5px">仅家庭账本</span>'
+      : '';
   var html =
     '<div class="monthnav">' +
     '<button type="button" data-month="' +
@@ -746,6 +775,7 @@ function renderExpenses(d) {
     shiftMonth(expMonth, 1) +
     '">下月 ›</button>' +
     exportButton +
+    exportHint +
     '<span class="muted" style="margin-left:auto">' +
     yuan(d.total_cents) +
     '</span></div>';
@@ -896,8 +926,10 @@ function shiftMonth(ym, delta) {
 
 function openSchedules() {
   openDrawer('schedules', '日程明细', () => {
+    var reqId = ++drawerReqId;
     api('/api/schedules')
       .then((d) => {
+        if (reqId !== drawerReqId) return;
         drawerSub.textContent = d.items.length + ' 项';
         if (!d.items.length) {
           drawerBody.innerHTML = '<div class="empty">没有活跃日程</div>';
@@ -939,13 +971,25 @@ function openSchedules() {
             .join('') +
           '</ul>';
       })
-      .catch(fail);
+      .catch((e) => {
+        if (reqId !== drawerReqId) return;
+        fail(e);
+      });
   });
 }
 
 function openDeliveries() {
   openDrawer('deliveries', '投递明细', () => {
-    api('/api/deliveries?limit=60').then(renderDeliveries).catch(fail);
+    var reqId = ++drawerReqId;
+    api('/api/deliveries?limit=60')
+      .then((d) => {
+        if (reqId !== drawerReqId) return;
+        renderDeliveries(d);
+      })
+      .catch((e) => {
+        if (reqId !== drawerReqId) return;
+        fail(e);
+      });
   });
 }
 function renderDeliveries(d) {
@@ -1004,98 +1048,113 @@ function renderDeliveries(d) {
   bindLoadMore();
 }
 
+function renderHolidaysView(h) {
+  holYear = h.year;
+  drawerSub.textContent = h.year + ' 年';
+  var html =
+    '<div class="monthnav">' +
+    '<select class="sel" id="hol-year">' +
+    h.years
+      .map((y) => '<option' + (y === h.year ? ' selected' : '') + '>' + esc(y) + '</option>')
+      .join('') +
+    '</select>' +
+    '<span class="muted">' +
+    h.days.filter((x) => x.day_type === 'holiday').length +
+    ' 天假期 · ' +
+    h.days.filter((x) => x.day_type === 'workday').length +
+    ' 天调休</span></div>';
+  if (h.upcoming.length) {
+    html +=
+      '<div class="sect"><h3>接下来的假期</h3><table><tbody>' +
+      h.upcoming
+        .map(
+          (u) =>
+            '<tr><td>' +
+            esc(u.name) +
+            '</td><td class="muted">' +
+            esc(u.date) +
+            '</td>' +
+            '<td class="num">' +
+            (u.in_progress
+              ? '<span class="chip teal">进行中</span>'
+              : u.days_until === 0
+                ? '<span class="chip teal">今天</span>'
+                : u.days_until + ' 天后') +
+            '</td></tr>',
+        )
+        .join('') +
+      '</tbody></table></div>';
+  }
+  html +=
+    '<div class="sect"><h3>' +
+    h.year +
+    ' 年安排</h3>' +
+    (h.days.length
+      ? '<table><thead><tr><th>日期</th><th>星期</th><th>名称</th><th class="num">类型</th></tr></thead><tbody>' +
+        h.days
+          .map(
+            (x) =>
+              '<tr><td>' +
+              esc(x.date.slice(5)) +
+              '</td><td class="muted">' +
+              esc(x.weekday) +
+              '</td><td>' +
+              esc(x.name) +
+              '</td>' +
+              '<td class="num">' +
+              (x.day_type === 'holiday'
+                ? '<span class="chip green">休</span>'
+                : '<span class="chip amber">班</span>') +
+              '</td></tr>',
+          )
+          .join('') +
+        '</tbody></table>'
+      : '<div class="empty">该年份暂无数据</div>') +
+    '</div>';
+  drawerBody.innerHTML = html;
+  /** @type {any} */
+  var sel = el('hol-year');
+  if (sel)
+    sel.addEventListener('change', () => {
+      var year = Number(sel.value);
+      holYear = year;
+      var reqId = ++drawerReqId;
+      api('/api/holidays?year=' + encodeURIComponent(String(year)))
+        .then((next) => {
+          if (reqId !== drawerReqId) return;
+          renderHolidaysView(next);
+        })
+        .catch((e) => {
+          if (reqId !== drawerReqId) return;
+          fail(e);
+        });
+    });
+}
+
 function openHolidays() {
   openDrawer('holidays', '节假日明细', () => {
-    api('/api/holidays')
+    var reqId = ++drawerReqId;
+    var path = holYear
+      ? '/api/holidays?year=' + encodeURIComponent(String(holYear))
+      : '/api/holidays';
+    api(path)
       .then((d) => {
-        var render = (year) => {
-          holYear = year;
-          api('/api/holidays?year=' + year)
-            .then((h) => {
-              drawerSub.textContent = h.year + ' 年';
-              var html =
-                '<div class="monthnav">' +
-                '<select class="sel" id="hol-year">' +
-                h.years
-                  .map(
-                    (y) =>
-                      '<option' + (y === h.year ? ' selected' : '') + '>' + esc(y) + '</option>',
-                  )
-                  .join('') +
-                '</select>' +
-                '<span class="muted">' +
-                h.days.filter((x) => x.day_type === 'holiday').length +
-                ' 天假期 · ' +
-                h.days.filter((x) => x.day_type === 'workday').length +
-                ' 天调休</span></div>';
-              if (h.upcoming.length) {
-                html +=
-                  '<div class="sect"><h3>接下来的假期</h3><table><tbody>' +
-                  h.upcoming
-                    .map(
-                      (u) =>
-                        '<tr><td>' +
-                        esc(u.name) +
-                        '</td><td class="muted">' +
-                        esc(u.date) +
-                        '</td>' +
-                        '<td class="num">' +
-                        (u.in_progress
-                          ? '<span class="chip teal">进行中</span>'
-                          : u.days_until === 0
-                            ? '<span class="chip teal">今天</span>'
-                            : u.days_until + ' 天后') +
-                        '</td></tr>',
-                    )
-                    .join('') +
-                  '</tbody></table></div>';
-              }
-              html +=
-                '<div class="sect"><h3>' +
-                h.year +
-                ' 年安排</h3>' +
-                (h.days.length
-                  ? '<table><thead><tr><th>日期</th><th>星期</th><th>名称</th><th class="num">类型</th></tr></thead><tbody>' +
-                    h.days
-                      .map(
-                        (x) =>
-                          '<tr><td>' +
-                          esc(x.date.slice(5)) +
-                          '</td><td class="muted">' +
-                          esc(x.weekday) +
-                          '</td><td>' +
-                          esc(x.name) +
-                          '</td>' +
-                          '<td class="num">' +
-                          (x.day_type === 'holiday'
-                            ? '<span class="chip green">休</span>'
-                            : '<span class="chip amber">班</span>') +
-                          '</td></tr>',
-                      )
-                      .join('') +
-                    '</tbody></table>'
-                  : '<div class="empty">该年份暂无数据</div>') +
-                '</div>';
-              drawerBody.innerHTML = html;
-              /** @type {any} */
-              var sel = el('hol-year');
-              if (sel)
-                sel.addEventListener('change', () => {
-                  render(sel.value);
-                });
-            })
-            .catch(fail);
-        };
-        render(holYear || d.year);
+        if (reqId !== drawerReqId) return;
+        renderHolidaysView(d);
       })
-      .catch(fail);
+      .catch((e) => {
+        if (reqId !== drawerReqId) return;
+        fail(e);
+      });
   });
 }
 
 function openJobs() {
   openDrawer('jobs', '定时任务', () => {
+    var reqId = ++drawerReqId;
     api('/api/jobs')
       .then((d) => {
+        if (reqId !== drawerReqId) return;
         var items = d.items || [];
         drawerSub.textContent = items.length + ' 个任务';
         if (!items.length) {
@@ -1107,6 +1166,14 @@ function openJobs() {
           items
             .map((j) => {
               var r = j.last_run;
+              var errText =
+                r?.error ||
+                (j.failed_24h > 0 &&
+                j.recent_failures &&
+                j.recent_failures[0] &&
+                j.recent_failures[0].error
+                  ? j.recent_failures[0].error
+                  : null);
               // 每个 job 展开最近 3 次运行：只看「最近一次」分不清「偶发失败」还是「一直失败」
               var recent = (j.recent_runs || [])
                 .slice(0, 3)
@@ -1129,8 +1196,8 @@ function openJobs() {
                   : '') +
                 '</div>' +
                 (recent.length ? '<div class="meta">' + recent.join(' · ') + '</div>' : '') +
-                (r && r.error
-                  ? '<div class="meta bad">' + esc(String(r.error).slice(0, 160)) + '</div>'
+                (errText
+                  ? '<div class="meta bad">' + esc(String(errText).slice(0, 160)) + '</div>'
                   : '') +
                 '</li>'
               );
@@ -1138,14 +1205,19 @@ function openJobs() {
             .join('') +
           '</ul></div>';
       })
-      .catch(fail);
+      .catch((e) => {
+        if (reqId !== drawerReqId) return;
+        fail(e);
+      });
   });
 }
 
 function openBudget() {
   openDrawer('budget', '预算明细', () => {
+    var reqId = ++drawerReqId;
     api('/api/budget')
       .then((d) => {
+        if (reqId !== drawerReqId) return;
         var ledgers = d.ledgers || [];
         drawerSub.textContent = d.month;
         if (!ledgers.length) {
@@ -1205,14 +1277,19 @@ function openBudget() {
           })
           .join('');
       })
-      .catch(fail);
+      .catch((e) => {
+        if (reqId !== drawerReqId) return;
+        fail(e);
+      });
   });
 }
 
 function openSystem() {
   openDrawer('system', '系统信息', () => {
+    var reqId = ++drawerReqId;
     api('/api/status')
       .then((s) => {
+        if (reqId !== drawerReqId) return;
         drawerBody.innerHTML =
           '<div class="sect"><table><tbody>' +
           '<tr><td>名称</td><td class="num">' +
@@ -1253,7 +1330,10 @@ function openSystem() {
           'GET <a href="#" data-api="/api/holidays" style="color:inherit">/api/holidays</a> · ' +
           'GET <a href="#" data-api="/api/jobs" style="color:inherit">/api/jobs</a></div></div>';
       })
-      .catch(fail);
+      .catch((e) => {
+        if (reqId !== drawerReqId) return;
+        fail(e);
+      });
   });
 }
 
@@ -1268,15 +1348,6 @@ var HANDLERS = {
   budget: openBudget,
   system: openSystem,
 };
-var TITLES = {
-  expenses: '支出明细',
-  schedules: '日程明细',
-  deliveries: '投递明细',
-  holidays: '节假日明细',
-  jobs: '定时任务',
-  budget: '预算明细',
-  system: '系统信息',
-};
 
 document.addEventListener('click', (/** @type {any} */ ev) => {
   // 原始状态链接不能直接用 href：普通导航不会带 Authorization 头，配了 token
@@ -1285,16 +1356,22 @@ document.addEventListener('click', (/** @type {any} */ ev) => {
   if (raw) {
     if (typeof ev.preventDefault === 'function') ev.preventDefault();
     var path = raw.getAttribute('data-api');
+    var reqId = ++drawerReqId;
+    drawerRawApi = true;
     drawerSub.textContent = path;
     drawerBody.innerHTML = '<div class="spin">加载中…</div>';
     api(path)
       .then((d) => {
+        if (reqId !== drawerReqId) return;
         drawerBody.innerHTML =
           '<pre style="white-space:pre-wrap;word-break:break-word;font-size:11.5px;margin:0">' +
           esc(JSON.stringify(d, null, 2)) +
           '</pre>';
       })
-      .catch(fail);
+      .catch((e) => {
+        if (reqId !== drawerReqId) return;
+        fail(e);
+      });
     return;
   }
   var target = ev.target.closest('[data-drawer]');
@@ -1307,8 +1384,25 @@ document.addEventListener('click', (/** @type {any} */ ev) => {
   }
   if (ev.target === scrim || ev.target.closest('#drawer-close')) closeDrawer();
 });
-document.addEventListener('keydown', (ev) => {
-  if (ev.key === 'Escape') closeDrawer();
+document.addEventListener('keydown', (/** @type {any} */ ev) => {
+  if (ev.key === 'Escape') {
+    closeDrawer();
+    return;
+  }
+  if (
+    (ev.key === 'Enter' || ev.key === ' ') &&
+    ev.target &&
+    typeof ev.target.closest === 'function'
+  ) {
+    var target = ev.target.closest('[data-drawer]');
+    if (target) {
+      if (typeof ev.preventDefault === 'function') ev.preventDefault();
+      var kind = target.getAttribute('data-drawer');
+      if (HANDLERS[kind]) {
+        HANDLERS[kind]();
+      }
+    }
+  }
 });
 
 refresh();
@@ -1317,6 +1411,13 @@ setInterval(() => {
   // 只刷新「开着的那张抽屉」：关着时不重跑渲染函数（会白拉一次接口）。
   // 必须走已保存的渲染函数，而不是 HANDLERS[kind]——后者会重走 openDrawer，
   // 把 body 打回「加载中…」、丢掉列表滚动位置（所选的月/年由 expMonth/holYear 保留）。
-  if (!drawerOpen || drawerRender === null) return;
+  // 若正在查看原始 JSON 或已翻页加载更多，跳过自动重绘以免覆盖用户上下文。
+  if (!drawerOpen || drawerRender === null || drawerRawApi) return;
+  if (
+    (drawer.dataset.kind === 'expenses' && expEntries.length > 50) ||
+    (drawer.dataset.kind === 'deliveries' && delItems.length > 60)
+  ) {
+    return;
+  }
   drawerRender();
 }, 30000);

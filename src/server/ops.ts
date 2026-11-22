@@ -6,6 +6,8 @@ import { resolveIdentity } from "../core/auth.js";
 import { backupStatus } from "../core/backup.js";
 import { probeWritable } from "../core/database.js";
 import { lastJobRun, lastOkJobRun } from "../core/jobs.js";
+import { logger, sanitizeLogText } from "../core/logger.js";
+import { gaugeValue, incCounter, snapshotCounters } from "../core/metrics.js";
 import {
   deliveryStatusCounts,
   failedRetryingDeliveryCount,
@@ -13,8 +15,6 @@ import {
   oldestPendingDeliveryAt,
   oldestQueuedDeliveryAt,
 } from "../core/notify.js";
-import { logger, sanitizeLogText } from "../core/logger.js";
-import { gaugeValue, incCounter, snapshotCounters } from "../core/metrics.js";
 import { qweatherUsage } from "../core/qweather.js";
 import { envClientAddress } from "../core/ratelimit.js";
 import { allJobs } from "../core/registry.js";
@@ -77,9 +77,13 @@ function num(value: number, fallback = 0): string {
   return Number.isInteger(value) ? String(value) : value.toFixed(3);
 }
 
-/** 文件字节数；文件不存在（尚无 WAL / 库文件被移走）按 0，不能让 stat 抛错打断整个抓取 */
+/** 文件字节数；文件不存在或 stat 失败（如 EACCES/EIO）按 0，不能让 stat 抛错打断整个抓取 */
 function fileBytes(path: string): number {
-  return statSync(path, { throwIfNoEntry: false })?.size ?? 0;
+  try {
+    return statSync(path, { throwIfNoEntry: false })?.size ?? 0;
+  } catch {
+    return 0;
+  }
 }
 
 /** 各 job 最近一次成功运行的时刻（Unix 秒）；从未成功返回 0 */

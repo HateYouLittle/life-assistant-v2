@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, it } from "node:test";
 import * as vm from "node:vm";
 import { statusPage } from "../src/server/page.js";
@@ -22,6 +24,8 @@ interface StubElement {
   innerHTML: string;
   textContent: string;
   className: string;
+  value: string;
+  disabled: boolean;
   dataset: Record<string, string>;
   attrs: Record<string, string>;
   /** 锚点下载桩：href 是 Blob objectURL，download 是文件名 */
@@ -48,6 +52,8 @@ function stubElement(): StubElement {
     innerHTML: "",
     textContent: "",
     className: "",
+    value: "",
+    disabled: false,
     dataset: {},
     attrs: {},
     href: "",
@@ -153,6 +159,10 @@ export interface PageRun {
   revokedUrls: string[];
   /** 派发一次点击（等价于点击带 data-drawer 的卡片），会跑真正的抽屉渲染路径 */
   clickDrawer(kind: string): void;
+  /** 派发一次键盘按键（等价于聚焦带 data-drawer 的卡片后按 Enter/Space） */
+  pressDrawerKey(kind: string, key: string): void;
+  /** 派发点击抽屉里的 [data-api] 链接 */
+  clickRawApi(path: string): void;
   /** 找到抽屉里某个 data-* 控件（不点击），用于先断言初始状态；找不到抛错 */
   findControl(attr: string, value: string): StubElement;
   /** 点击抽屉里某个 data-* 控件（如 data-export），触发页面脚本注册的 click 处理器；
@@ -171,6 +181,7 @@ export function runPageScript(env: TestEnv, search: string): PageRun {
   const app = createStatusApp(env.config, env.db);
 
   const clickHandlers: ((ev: unknown) => void)[] = [];
+  const keydownHandlers: ((ev: unknown) => void)[] = [];
   const intervals: (() => void)[] = [];
   const elements = new Map<string, StubElement>();
   const authHeaders: (string | undefined)[] = [];
@@ -194,6 +205,7 @@ export function runPageScript(env: TestEnv, search: string): PageRun {
       },
       addEventListener(type: string, handler: (ev: unknown) => void) {
         if (type === "click") clickHandlers.push(handler);
+        else if (type === "keydown") keydownHandlers.push(handler);
       },
       // 下载桩：a[download].click() 不真正写文件，只记录调用了什么
       createElement: (): StubElement => {
@@ -265,6 +277,18 @@ export function runPageScript(env: TestEnv, search: string): PageRun {
       target.dataset.drawer = kind;
       target.setAttribute("data-drawer", kind);
       for (const handler of clickHandlers) handler({ target });
+    },
+    pressDrawerKey(kind: string, key: string) {
+      const target = stubElement();
+      target.dataset.drawer = kind;
+      target.setAttribute("data-drawer", kind);
+      for (const handler of keydownHandlers) handler({ key, target, preventDefault() {} });
+    },
+    clickRawApi(path: string) {
+      const target = stubElement();
+      target.setAttribute("data-api", path);
+      target.closest = (selector: string) => (selector === "[data-api]" ? target : null);
+      for (const handler of clickHandlers) handler({ target, preventDefault() {} });
     },
     findControl(attr: string, value: string) {
       const control = renderedControls.find(
@@ -492,11 +516,27 @@ describe("看板抽屉（点击委托 + 明细渲染）", () => {
       const run = runPageScript(env, "");
       run.clickDrawer("holidays");
       const rendered = await waitFor(() =>
-        (run.elements.get("drawer-body")?.innerHTML ?? "").includes("年安排"),
+        (run.elements.get("drawer-body")?.innerHTML ?? "").includes(`${year} 年安排`),
       );
       assert.ok(rendered);
-      const html = run.elements.get("drawer-body")?.innerHTML ?? "";
-      assert.match(html, new RegExp(`${year} 年安排`), "默认展示当年");
+
+      // 切换到次年：修改 #hol-year 并派发 change
+      const sel = run.elements.get("hol-year");
+      assert.ok(sel !== undefined, "应存在 #hol-year 下拉框");
+      sel.value = String(year + 1);
+      for (const h of sel.handlers.change ?? []) h();
+      const switched = await waitFor(() =>
+        (run.elements.get("drawer-body")?.innerHTML ?? "").includes(`${year + 1} 年安排`),
+      );
+      assert.ok(switched, `切到 ${year + 1} 年后应渲染次年安排`);
+
+      // 触发 30s 自动刷新并等待异步重渲染完成，年份必须保持在 year + 1
+      const beforeCalls = run.fetchCalls.length;
+      run.runIntervals();
+      await waitFor(() => run.fetchCalls.length >= beforeCalls + 2);
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      const afterHtml = run.elements.get("drawer-body")?.innerHTML ?? "";
+      assert.match(afterHtml, new RegExp(`${year + 1} 年安排`), "30s 刷新不得把所选年份打回当年");
     } finally {
       cleanupTestEnv(env);
     }
@@ -516,6 +556,47 @@ describe("看板抽屉（点击委托 + 明细渲染）", () => {
       const html = run.elements.get("drawer-body")?.innerHTML ?? "";
       assert.doesNotMatch(html, /<div class="spin">/, "自动刷新不应把抽屉打回「加载中…」");
       assert.match(html, new RegExp(`${year} 年安排`), "刷新后仍显示所选年份");
+    } finally {
+      cleanupTestEnv(env);
+    }
+  });
+
+  it("键盘可访问性：卡片聚焦后按 Enter 可打开对应抽屉", async () => {
+    const env = makeTestEnv();
+    try {
+      seedExpense(env);
+      const run = runPageScript(env, "");
+      run.pressDrawerKey("system", "Enter");
+      const rendered = await waitFor(() =>
+        (run.elements.get("drawer-body")?.innerHTML ?? "").includes("运行时长"),
+      );
+      assert.ok(rendered, "按 Enter 应打开对应抽屉并渲染内容");
+      assert.equal(run.elements.get("drawer")?.attrs["aria-hidden"], "false");
+    } finally {
+      cleanupTestEnv(env);
+    }
+  });
+
+  it("30s 自动刷新不覆盖已查看的原始 JSON（data-api）视图", async () => {
+    const env = makeTestEnv();
+    try {
+      seedExpense(env);
+      const run = runPageScript(env, "");
+      run.clickDrawer("system");
+      await waitFor(() => (run.elements.get("drawer-body")?.innerHTML ?? "").includes("原始状态"));
+      run.clickRawApi("/api/status");
+      const rawShown = await waitFor(() =>
+        (run.elements.get("drawer-body")?.innerHTML ?? "").includes("<pre"),
+      );
+      assert.ok(rawShown, "点击 data-api 应显示原始 JSON");
+
+      run.runIntervals();
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      assert.match(
+        run.elements.get("drawer-body")?.innerHTML ?? "",
+        /<pre/,
+        "30s 自动刷新不得把原始 JSON 视图刷回系统信息表格",
+      );
     } finally {
       cleanupTestEnv(env);
     }
@@ -610,6 +691,33 @@ describe("看板「定时任务」卡片", () => {
       );
       assert.match(run.elements.get("backup-stats")?.innerHTML ?? "", /无校验标记|可信/);
       assert.match(run.elements.get("backup-last")?.innerHTML ?? "", /还没有备份/);
+    } finally {
+      cleanupTestEnv(env);
+    }
+  });
+
+  it("备份卡片：仅有非规范 .db 文件（latest=null, non_canonical>0）显示 0 份并提示非规范文件", async () => {
+    const env = makeTestEnv();
+    try {
+      mkdirSync(env.config.backupDir, { recursive: true });
+      writeFileSync(join(env.config.backupDir, "life-assistant-pre-v5-test.db"), "stub");
+      const run = runPageScript(env, "");
+      const rendered = await waitFor(() =>
+        (run.elements.get("backup-last")?.innerHTML ?? "").includes("非规范文件"),
+      );
+      assert.ok(
+        rendered,
+        `备份卡片应提示非规范文件：${run.elements.get("backup-last")?.innerHTML}`,
+      );
+      assert.match(
+        run.elements.get("backup-stats")?.innerHTML ?? "",
+        /0<\/div><div class="l">份备份/,
+        "仅有非规范文件时规范备份数应为 0",
+      );
+      assert.match(
+        run.elements.get("backup-last")?.innerHTML ?? "",
+        /还没有规范备份 · <span class="warn">1 个非规范文件<\/span>/,
+      );
     } finally {
       cleanupTestEnv(env);
     }
@@ -769,6 +877,15 @@ describe("看板明细「加载更多」", () => {
         run.elements.get("exp-entries-title")?.textContent ?? "",
         /^逐笔$/,
         "到底后标题不再显示（已显示 55/55）",
+      );
+
+      // 已加载超过第 1 页时，30s 自动刷新不得重置回到 50 行
+      run.runIntervals();
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      assert.equal(
+        countRows(run.elements.get("exp-entries")?.innerHTML ?? ""),
+        55,
+        "30s 自动刷新不得覆盖已翻页加载的 55 行支出",
       );
     } finally {
       cleanupTestEnv(env);

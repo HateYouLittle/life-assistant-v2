@@ -1,10 +1,12 @@
 import { randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
 import type { DatabaseSync } from "node:sqlite";
-import { Hono } from "hono";
+import { type Context, Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
 import { DateTime } from "luxon";
 import type { ResolvedConfig } from "../config.js";
 import { type Identity, resolveIdentity } from "../core/auth.js";
+import { backupStatus } from "../core/backup.js";
 import { pingDatabase } from "../core/database.js";
 import { failedHolidayYears } from "../core/holiday.js";
 import { countFailedJobRunsSince } from "../core/jobs.js";
@@ -16,7 +18,6 @@ import { allJobs } from "../core/registry.js";
 import { listProfiles } from "../core/settings.js";
 import { countLedgers, expenseCsv, expenseCsvFilename } from "../modules/bookkeeping/service.js";
 import { TZ, todayIso } from "../time.js";
-import { backupStatus } from "../core/backup.js";
 import { budgetPayload } from "./budget.js";
 import {
   activeScheduleCount,
@@ -42,6 +43,28 @@ function visibleProfileId(identity: Identity): string | undefined {
   return identity.kind === "profile" ? identity.profileId : undefined;
 }
 
+import type { JobDetailItem, JobRunSummary } from "./details.js";
+
+const PROFILE_JOB_ERROR_REDACTED = "任务执行失败（详情见服务端日志）";
+
+function redactRunError(run: JobRunSummary): JobRunSummary;
+function redactRunError(run: JobRunSummary | null): JobRunSummary | null;
+function redactRunError(run: JobRunSummary | null): JobRunSummary | null {
+  if (run === null || run.error === null) return run;
+  return { ...run, error: PROFILE_JOB_ERROR_REDACTED };
+}
+
+function redactJobDetailsForProfile(items: JobDetailItem[]): JobDetailItem[] {
+  return items.map((item) => ({
+    ...item,
+    last_run: redactRunError(item.last_run),
+    recent_failures: item.recent_failures.map((f) =>
+      f.error === null ? f : { ...f, error: PROFILE_JOB_ERROR_REDACTED },
+    ),
+    recent_runs: item.recent_runs.map((r) => redactRunError(r)),
+  }));
+}
+
 export function statusPayload(
   config: ResolvedConfig,
   db: DatabaseSync,
@@ -54,9 +77,10 @@ export function statusPayload(
 
   const expenses = expenseDetails(db, month, "1", undefined, { profileId });
   const deliveries = deliveryDetails(db, "1", undefined, profileId);
-  const schedules = scheduleDetails(db, "50", profileId);
+  const schedules = scheduleDetails(db, "5", profileId);
   const holidays = holidayDetails(db, undefined);
-  const jobs = jobDetails(db);
+  const rawJobs = jobDetails(db);
+  const jobs = profileId === undefined ? rawJobs : redactJobDetailsForProfile(rawJobs);
   // 预算卡片首屏数据源：与支出卡片同一个月（自然月全月），卡片内容因此不必额外拉接口。
   // 预算仍只统计家庭账本（见 budget.ts 的口径），Profile 视图不额外暴露个人账本预算。
   const budget = budgetPayload(db, month);
@@ -120,8 +144,29 @@ export function statusPayload(
       next: holidays.upcoming[0] ?? null,
     },
     // 备份卡片：只读旁车（零开库），最坏情况比「新鲜但坏」的误导要好
+    // 个人视图脱敏（S4）：省略宿主机目录 dir 与 latest.path
     backup: (() => {
       const status = backupStatus(config, undefined, { sidecar: true });
+      if (profileId !== undefined) {
+        const latest =
+          status.latest === null
+            ? null
+            : {
+                name: status.latest.name,
+                mtimeMs: status.latest.mtimeMs,
+                sizeBytes: status.latest.sizeBytes,
+                canonical: status.latest.canonical,
+              };
+        return {
+          latest,
+          age_hours: status.ageHours,
+          stale: status.stale,
+          verified: status.latestVerified,
+          sidecar: status.sidecarState,
+          count: status.files.length,
+          non_canonical: status.nonCanonical.length,
+        };
+      }
       return {
         dir: status.dir,
         latest: status.latest,
@@ -149,7 +194,18 @@ export function statusPayload(
 
 /** Hono 上下文变量：请求身份（master / 某个 Profile），由 /api/* 中间件写入 */
 export interface StatusEnv {
-  Variables: { identity: Identity };
+  Variables: { identity?: Identity };
+}
+
+/** Fail-closed 身份提取：中间件未写入或被绕过时绝不静默退回 master，直接返回 401 */
+function requireIdentity(c: Context<StatusEnv>): Identity {
+  const identity = c.get("identity");
+  if (identity === undefined) {
+    throw new HTTPException(401, {
+      res: c.json({ error: "unauthorized" }, 401),
+    });
+  }
+  return identity;
 }
 
 export function createStatusApp(config: ResolvedConfig, db: DatabaseSync): Hono<StatusEnv> {
@@ -158,13 +214,15 @@ export function createStatusApp(config: ResolvedConfig, db: DatabaseSync): Hono<
   // - nosniff：避免把 JSON 当脚本执行
   // - no-referrer：凭据可能出现在 /api/*?token= 的 URL 里，Referer 不能外泄
   // - X-Frame-Options：禁止被其它站点内嵌（点击劫持）
-  // - /api/* 一律 no-store：明细是实时数据，且不应留在浏览器/代理缓存里
+  // - /api/*、/、/healthz 一律 no-store：避免敏感明细或实时状态进浏览器/代理缓存
   app.use("*", async (c, next) => {
     await next();
     c.header("X-Content-Type-Options", "nosniff");
     c.header("Referrer-Policy", "no-referrer");
     c.header("X-Frame-Options", "DENY");
-    if (c.req.path.startsWith("/api/")) c.header("Cache-Control", "no-store");
+    if (c.req.path.startsWith("/api/") || c.req.path === "/" || c.req.path === "/healthz") {
+      c.header("Cache-Control", "no-store");
+    }
   });
   app.use("/api/*", async (c, next) => {
     const identity = resolveIdentity({
@@ -188,25 +246,29 @@ export function createStatusApp(config: ResolvedConfig, db: DatabaseSync): Hono<
     await next();
   });
 
-  app.get("/api/status", (c) => c.json(statusPayload(config, db, c.get("identity"))));
+  app.get("/api/status", (c) => c.json(statusPayload(config, db, requireIdentity(c))));
   // offset/limit 都透传给详情查询：看板明细「加载更多」按 next_offset 续页。
   // 参数解析与夹紧统一在 details.ts（clampLimit/clampOffset），路由不做业务判断；
   // profile token 时用 scope 把账本范围限定为「家庭 + 本人个人」。
   app.get("/api/expenses", (c) =>
     c.json(
       expenseDetails(db, c.req.query("month"), c.req.query("limit"), c.req.query("offset"), {
-        profileId: visibleProfileId(c.get("identity")),
+        profileId: visibleProfileId(requireIdentity(c)),
       }),
     ),
   );
   // 预算看板：每个活跃家庭账本的总额/分类预算对照 + 可执行建议。
   // 月份缺省/非法回退当月（与 /api/expenses 同一 normalizeMonth 口径）；
-  // 鉴权与 no-store 由上面的 /api/* master 中间件统一兜住。
-  app.get("/api/budget", (c) => c.json(budgetPayload(db, c.req.query("month"))));
+  // 鉴权与 no-store 由上面的 /api/* 中间件统一兜住。
+  app.get("/api/budget", (c) => {
+    requireIdentity(c);
+    return c.json(budgetPayload(db, c.req.query("month")));
+  });
   // 家庭账本支出 CSV：固定只导出家庭账本（不随 Profile 视图扩大到个人账本 —— 导出是
   // 共享看板能力，个人账本导出走 MCP expense {action:"export"}），区间与 /api/expenses
   // 同为「自然月全月」；鉴权与 no-store 由上面的 /api/* 中间件统一兜住。
   app.get("/api/expenses.csv", (c) => {
+    requireIdentity(c);
     const month = normalizeMonth(c.req.query("month"));
     const result = expenseCsv(db, { month });
     return c.body(result.csv, 200, {
@@ -216,23 +278,32 @@ export function createStatusApp(config: ResolvedConfig, db: DatabaseSync): Hono<
   });
   app.get("/api/schedules", (c) =>
     c.json({
-      items: scheduleDetails(db, c.req.query("limit"), visibleProfileId(c.get("identity"))),
+      items: scheduleDetails(db, c.req.query("limit"), visibleProfileId(requireIdentity(c))),
     }),
   );
   // 定时任务全量明细：每 job 的最近运行/最近成功/24h 失败。doctor --live 也读它，
-  // 鉴权与 no-store 由上面的 /api/* 中间件统一兜住（运维数据不含 Profile 隐私）。
-  app.get("/api/jobs", (c) => c.json({ items: jobDetails(db) }));
+  // 鉴权与 no-store 由上面的 /api/* 中间件统一兜住；Profile token 下脱敏原始 error。
+  app.get("/api/jobs", (c) => {
+    const identity = requireIdentity(c);
+    const items = jobDetails(db);
+    return c.json({
+      items: identity.kind === "profile" ? redactJobDetailsForProfile(items) : items,
+    });
+  });
   app.get("/api/deliveries", (c) =>
     c.json(
       deliveryDetails(
         db,
         c.req.query("limit"),
         c.req.query("offset"),
-        visibleProfileId(c.get("identity")),
+        visibleProfileId(requireIdentity(c)),
       ),
     ),
   );
-  app.get("/api/holidays", (c) => c.json(holidayDetails(db, c.req.query("year"))));
+  app.get("/api/holidays", (c) => {
+    requireIdentity(c);
+    return c.json(holidayDetails(db, c.req.query("year")));
+  });
   // 存活探针：不鉴权、不查明细，只回答「进程还在、库还开着」。
   // systemd / uptime 监控用它，而不是用需要 token 的 /api/status。
   app.get("/healthz", (c) => {

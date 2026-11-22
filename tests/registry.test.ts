@@ -130,7 +130,7 @@ describe("registry 契约", () => {
       "holiday.refresh",
       "holiday.workday_watch",
       "maintenance.daily_backup",
-      // 每日 04:50 的 launchd 日志轮转（copytruncate + LOG_KEEP 份保留）
+      // 每日 04:55 的 launchd 日志轮转（copytruncate + LOG_KEEP 份保留）
       "maintenance.log_rotate",
       // 每日 WAL checkpoint（运维加固），与备份分开登记，便于状态页分辨失败来源
       "maintenance.wal_checkpoint",
@@ -188,11 +188,22 @@ describe("registry 契约", () => {
     assert.match(described("to"), /与 month 互斥/);
   });
 
+  /** 递归收集目录下所有 .ts 文件（返回相对 dir 的 posix 路径） */
+  function scanTsFiles(dir: string, prefix = ""): string[] {
+    const out: string[] = [];
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const rel = prefix === "" ? entry.name : `${prefix}/${entry.name}`;
+      if (entry.isDirectory()) out.push(...scanTsFiles(join(dir, entry.name), rel));
+      else if (entry.name.endsWith(".ts")) out.push(rel);
+    }
+    return out;
+  }
+
   it("核心不 import 模块内部（静态 import 图检查，而非仅运行时查重）", () => {
     // registry.ts 的注释声称本文件强制「核心不 import 模块内部」。运行时查重做不到这点，
     // 这里直接检查 src/core 下每个源文件的静态 import，让注释与实现一致。
     const coreDir = fileURLToPath(new URL("../src/core/", import.meta.url));
-    const files = readdirSync(coreDir).filter((f) => f.endsWith(".ts"));
+    const files = scanTsFiles(coreDir);
     assert.ok(files.length > 0, "应当读到 src/core 下的源文件");
     // 核心层连模块注册入口都不许 import（那是 daemon 的活）：这里不放行 index.js
     const offenders = files.flatMap((file) =>
@@ -212,7 +223,7 @@ describe("registry 契约", () => {
     // 于是 inputSchema 不再是唯一契约（手写一套校验）。
     // 这里把 core→modules 的扫描扩到 server 层：模块内部 import 必须逐条登记在白名单里。
     const serverDir = fileURLToPath(new URL("../src/server/", import.meta.url));
-    const files = readdirSync(serverDir).filter((f) => f.endsWith(".ts"));
+    const files = scanTsFiles(serverDir);
     assert.ok(files.length > 0, "应当读到 src/server 下的源文件");
     const offenders: string[] = [];
     for (const file of files) {
@@ -242,7 +253,7 @@ describe("registry 契约", () => {
     // 锚定 `db.`：details.ts 里的 /regex/.exec(minute) 不会误报
     const directSql = /\bdb\s*\.\s*(prepare|exec)\s*\(/;
     const serverDir = fileURLToPath(new URL("../src/server/", import.meta.url));
-    const files = readdirSync(serverDir).filter((f) => f.endsWith(".ts"));
+    const files = scanTsFiles(serverDir);
     assert.ok(files.length > 0, "应当读到 src/server 下的源文件");
     const offenders = files.filter((f) => directSql.test(readFileSync(join(serverDir, f), "utf8")));
     assert.deepEqual(

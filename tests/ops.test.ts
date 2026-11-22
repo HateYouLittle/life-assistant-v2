@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { unlinkSync, writeFileSync } from "node:fs";
+import { truncateSync, unlinkSync, writeFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import { Hono } from "hono";
-import { sanitizeLogText } from "../src/core/logger.js";
 import { runBackup } from "../src/core/backup.js";
+import { sanitizeLogText } from "../src/core/logger.js";
 import { allJobs } from "../src/core/registry.js";
-import { createOpsApp, escapeLabelValue } from "../src/server/ops.js";
+import { createOpsApp, escapeLabelValue, READYZ_WAL_MAX_BYTES } from "../src/server/ops.js";
 import { cleanupTestEnv, makeTestEnv, type TestEnv } from "./helpers.js";
 // 副作用 import：注册全部模块，/metrics 的 job 行才有内容（与 daemon 同一份注册表）
 import "../src/modules/index.js";
@@ -380,6 +380,44 @@ describe("/readyz", () => {
       assert.ok(body.reasons.includes("db_not_writable"), `reasons: ${body.reasons.join(",")}`);
     } finally {
       // cleanupTestEnv 对已关闭的库安全（helpers 里先判 isOpen 再 close）
+      cleanupTestEnv(env);
+    }
+  });
+
+  it("WAL 超过上限 → 503（原因 wal_too_large）", async () => {
+    const env = makeTestEnv();
+    try {
+      // 用 sparse 文件模拟超大 WAL，不占真实磁盘空间
+      const walPath = `${env.config.dbPath}-wal`;
+      writeFileSync(walPath, Buffer.alloc(0));
+      truncateSync(walPath, READYZ_WAL_MAX_BYTES + 1);
+      const response = await app(env).request("/readyz");
+      assert.equal(response.status, 503);
+      const body = (await response.json()) as { ok: boolean; reasons: string[] };
+      assert.equal(body.ok, false);
+      assert.ok(body.reasons.includes("wal_too_large"), `reasons: ${body.reasons.join(",")}`);
+    } finally {
+      cleanupTestEnv(env);
+    }
+  });
+
+  it("stat 失败（例如无效路径/权限问题）不让 /readyz 或 /metrics 变成 500", async () => {
+    const env = makeTestEnv();
+    try {
+      // 传入一个含 NUL 字节的路径让 statSync 同步抛 ERR_INVALID_ARG_VALUE（非 ENOENT）
+      const brokenConfig = { ...env.config, dbPath: `${env.config.dbPath}\0broken` };
+      const brokenApp = new Hono().route("/", createOpsApp(brokenConfig, env.db));
+      const readyRes = await brokenApp.request("/readyz");
+      assert.ok(
+        readyRes.status === 200 || readyRes.status === 503,
+        `stat 失败不得导致 500，实际 ${readyRes.status}`,
+      );
+      const metricsRes = await brokenApp.request("/metrics");
+      assert.equal(metricsRes.status, 200, "stat 失败时 /metrics 仍应正常输出（字节数回退 0）");
+      const text = await metricsRes.text();
+      assert.equal(metricValue(text, "life_assistant_db_bytes"), 0);
+      assert.equal(metricValue(text, "life_assistant_wal_bytes"), 0);
+    } finally {
       cleanupTestEnv(env);
     }
   });

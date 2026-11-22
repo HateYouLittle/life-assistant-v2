@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it, type TestContext } from "node:test";
 import * as vm from "node:vm";
 import { DateTime } from "luxon";
+import { runBackup } from "../src/core/backup.js";
 import { allJobs } from "../src/core/registry.js";
 import { resolveToken, statusPage } from "../src/server/page.js";
 import { createStatusApp, statusPayload } from "../src/server/status.js";
@@ -148,7 +149,12 @@ describe("状态接口", () => {
 
       const page = await a.request("/");
       assert.equal(page.status, 200);
+      assert.equal(page.headers.get("cache-control"), "no-store", "状态页 HTML 不得被缓存");
       assert.equal(page.headers.get("x-frame-options"), "DENY", "状态页不得被其它站点内嵌");
+
+      const health = await a.request("/healthz");
+      assert.equal(health.status, 200);
+      assert.equal(health.headers.get("cache-control"), "no-store", "/healthz 不得被缓存");
 
       // CSP：脚本只认 nonce，注入的 <img onerror=…> 之类内联处理器会被浏览器拒绝
       const csp = page.headers.get("content-security-policy") ?? "";
@@ -162,6 +168,12 @@ describe("状态接口", () => {
         html.includes(`<script nonce="${nonce}">`),
         "内联脚本必须带上响应头里的同一个 nonce，否则整屏脚本不会执行",
       );
+
+      env.db.close();
+      const closedHealth = await a.request("/healthz");
+      assert.equal(closedHealth.status, 503, "库关闭后 /healthz 必须返回 503");
+      assert.equal(closedHealth.headers.get("cache-control"), "no-store");
+      assert.equal(((await closedHealth.json()) as { ok: boolean }).ok, false);
     } finally {
       cleanupTestEnv(env);
     }
@@ -1159,6 +1171,71 @@ describe("Profile 看板可见性（隔离）", () => {
         "n-default",
       ]);
       assert.equal(deliveries.items_total, 2);
+    } finally {
+      cleanupTestEnv(env);
+    }
+  });
+
+  it("个人视图脱敏（S4）：省略 backup.dir 与 latest.path，并隐藏 job 原始错误文本", async () => {
+    const env = makeIsolatedEnv();
+    try {
+      runBackup(env.config);
+      const started = new Date().toISOString();
+      env.db
+        .prepare(
+          `INSERT INTO job_runs (job_name, module, trigger, scheduled_for, started_at, finished_at, status, error)
+           VALUES ('daily_brief', 'weather', 'cron', ?, ?, ?, 'failed', 'SQLITE_ERROR: /secret/host/path')`,
+        )
+        .run(started, started, started);
+
+      const a = app(env);
+      const profileStatus = (await (await a.request("/api/status", withToken(BESTIE))).json()) as {
+        backup: { dir?: string; latest: { name: string; path?: string } | null };
+        jobs: {
+          runs: {
+            name: string;
+            last_run: { error: string | null } | null;
+            recent_failures: { error: string | null }[];
+            recent_runs: { error: string | null }[];
+          }[];
+        };
+      };
+      assert.equal("dir" in profileStatus.backup, false, "个人视图不得暴露 backup.dir");
+      assert.ok(profileStatus.backup.latest !== null);
+      assert.equal(
+        "path" in profileStatus.backup.latest,
+        false,
+        "个人视图不得暴露 backup.latest.path",
+      );
+      assert.match(profileStatus.backup.latest.name, /^life-assistant-.*\.db$/);
+
+      const profileBrief = profileStatus.jobs.runs.find((r) => r.name === "daily_brief");
+      assert.equal(profileBrief?.last_run?.error, "任务执行失败（详情见服务端日志）");
+      assert.equal(profileBrief?.recent_failures[0]?.error, "任务执行失败（详情见服务端日志）");
+      assert.equal(profileBrief?.recent_runs[0]?.error, "任务执行失败（详情见服务端日志）");
+
+      const profileJobs = (await (await a.request("/api/jobs", withToken(BESTIE))).json()) as {
+        items: {
+          name: string;
+          last_run: { error: string | null } | null;
+          recent_failures: { error: string | null }[];
+        }[];
+      };
+      const jobsBrief = profileJobs.items.find((r) => r.name === "daily_brief");
+      assert.equal(jobsBrief?.last_run?.error, "任务执行失败（详情见服务端日志）");
+      assert.equal(jobsBrief?.recent_failures[0]?.error, "任务执行失败（详情见服务端日志）");
+
+      // master 视图保持完整路径与原始错误
+      const masterStatus = (await (await a.request("/api/status", withToken(MASTER))).json()) as {
+        backup: { dir?: string; latest: { path?: string } | null };
+        jobs: { runs: { name: string; last_run: { error: string | null } | null }[] };
+      };
+      assert.equal(masterStatus.backup.dir, env.config.backupDir);
+      assert.ok(masterStatus.backup.latest?.path?.includes(env.config.backupDir));
+      assert.equal(
+        masterStatus.jobs.runs.find((r) => r.name === "daily_brief")?.last_run?.error,
+        "SQLITE_ERROR: /secret/host/path",
+      );
     } finally {
       cleanupTestEnv(env);
     }

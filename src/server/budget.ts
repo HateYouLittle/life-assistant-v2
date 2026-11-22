@@ -25,7 +25,7 @@ import { normalizeMonth } from "./details.js";
  */
 
 /** 没设预算时的提示（页面卡片与 /api/budget 共用同一份文案，避免两处漂移） */
-export const UNSET_BUDGET_SUGGESTION = '未设预算，可用 expense {action:"budget"} 设置';
+export const UNSET_BUDGET_SUGGESTION = '未设预算，可用 ledger {action:"budget"} 设置';
 
 /** 分 → `¥12.34`（固定两位小数、不带千分位：建议文案要稳定可断言） */
 function yuan(cents: number): string {
@@ -168,7 +168,7 @@ export function budgetPayload(
   rawMonth?: string,
   now: DateTime = DateTime.now().setZone(TZ),
 ): BudgetPayload {
-  const month = normalizeMonth(rawMonth);
+  const month = normalizeMonth(rawMonth, now.setZone(TZ).toFormat("yyyy-LL"));
   const { day, daysInMonth } = monthProgress(month, now);
   const ledgers = listActiveFamilyLedgers(db);
 

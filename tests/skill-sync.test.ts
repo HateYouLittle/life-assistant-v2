@@ -1,10 +1,21 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
+// @ts-expect-error scripts/*.mjs 无类型声明
+import { installPath } from "../scripts/skill-sync.mjs";
 
 /**
  * `scripts/skill-sync.mjs` 的端到端契约（跑真实脚本，不 mock）。
@@ -170,6 +181,70 @@ describe("skill:sync 安装副本生成", () => {
       assert.match(result.stdout, /跳过/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("未传 --overlays 时，默认从 --home 推导 <home>/skill-overlays", () => {
+    const fx = makeFixture();
+    try {
+      mkdirSync(fx.overlays, { recursive: true });
+      writeFileSync(join(fx.overlays, "bestie.md"), OVERLAY);
+      const result = spawnSync(process.execPath, [SCRIPT, "--root", fx.root, "--home", fx.home], {
+        encoding: "utf8",
+      });
+      assert.equal(result.status, 0, result.stderr);
+      const bestie = installed(fx, "bestie");
+      assert.ok(
+        bestie.endsWith(OVERLAY),
+        "不传 --overlays 也应自动读取 --home 下的 skill-overlays",
+      );
+    } finally {
+      rmSync(fx.dir, { recursive: true, force: true });
+    }
+  });
+
+  it("拒绝未知 CLI 参数及缺失参数值的标志（退出码 2）", () => {
+    const unknown = spawnSync(process.execPath, [SCRIPT, "--chekc"], { encoding: "utf8" });
+    assert.equal(unknown.status, 2);
+    assert.match(unknown.stderr, /未知选项: --chekc/);
+
+    const missingVal = spawnSync(process.execPath, [SCRIPT, "--home", "--check"], {
+      encoding: "utf8",
+    });
+    assert.equal(missingVal.status, 2);
+    assert.match(missingVal.stderr, /缺少参数值/);
+
+    const help = spawnSync(process.execPath, [SCRIPT, "--help"], { encoding: "utf8" });
+    assert.equal(help.status, 0);
+    assert.match(help.stdout, /用法:/);
+  });
+
+  it("installPath 拒绝路径穿越等非法 profile 名", () => {
+    assert.throws(() => installPath("/tmp/home", "../outside"), /非法的 profile 名称/);
+    assert.throws(() => installPath("/tmp/home", "a/b"), /非法的 profile 名称/);
+    assert.throws(() => installPath("/tmp/home", "a\\b"), /非法的 profile 名称/);
+    assert.throws(() => installPath("/tmp/home", ""), /非法的 profile 名称/);
+  });
+
+  it("拒绝写入指向仓库或其他文件的符号链接 SKILL.md", () => {
+    const fx = makeFixture();
+    try {
+      const dest = join(fx.home, "skills", "life-assistant", "SKILL.md");
+      unlinkSync(dest);
+      symlinkSync(join(fx.root, "skill", "SKILL.md"), dest);
+      mkdirSync(fx.overlays, { recursive: true });
+      writeFileSync(join(fx.overlays, "default.md"), OVERLAY);
+
+      const result = run(fx);
+      assert.notEqual(result.status, 0, "符号链接目标必须被拒绝");
+      assert.match(result.stderr, /符号链接/);
+      assert.equal(
+        readFileSync(join(fx.root, "skill", "SKILL.md"), "utf8"),
+        BASE,
+        "仓库源文件不得被覆写",
+      );
+    } finally {
+      rmSync(fx.dir, { recursive: true, force: true });
     }
   });
 });

@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -30,3 +33,5 @@ jobs:
       - name: Run tests
         run: npm test -- --test-concurrency=2 || npm test -- --test-concurrency=2
       - run: npm run build
+      - name: Smoke test dist
+        run: node -e 'import("./dist/server/page-script.js").then((m) => { if (!m.SCRIPT.includes("resolveToken")) process.exit(1); })'

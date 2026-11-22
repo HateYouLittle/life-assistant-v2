@@ -74,7 +74,7 @@ describe("budgetSuggestion（建议口径）", () => {
   it("未设预算：提示设置方法，不编造比例", () => {
     const result = budgetSuggestion({ budget: 0, spent: 5000, day: 10, daysInMonth: 30 });
     assert.equal(result.suggestion, UNSET_BUDGET_SUGGESTION);
-    assert.equal(result.suggestion, '未设预算，可用 expense {action:"budget"} 设置');
+    assert.equal(result.suggestion, '未设预算，可用 ledger {action:"budget"} 设置');
     assert.equal(result.ratio, 0);
     assert.equal(result.pace, 0);
     assert.equal(result.remaining_cents, 0);
@@ -263,12 +263,17 @@ describe("budgetPayload（数据口径）", () => {
     }
   });
 
-  it("月份非法/缺省回退当月；过去月份按整月时间进度", () => {
+  it("月份非法/缺省回退当月；缺省时采用注入 now 的本地月份；过去月份按整月时间进度", () => {
     const env = makeTestEnv();
     try {
       seedFixture(env);
       const fallback = budgetPayload(env.db, "2099-13");
       assert.equal(fallback.month, todayIso().slice(0, 7), "非法月份必须回退当月而不是空数据");
+
+      const injected = budgetPayload(env.db, undefined, NOW);
+      assert.equal(injected.month, "2026-10", "rawMonth 缺省时应取注入 now 的本地月份");
+      const injectedFamily = injected.ledgers.find((l) => l.ledger_id === "a");
+      assert.equal(injectedFamily?.total?.spent_cents, 13000);
 
       // 2026-09 已过完：时间进度=1，pace 恒等于 ratio（不会因为「今天还很早」误报超速）
       const past = budgetPayload(env.db, "2026-09", NOW);
@@ -338,7 +343,7 @@ describe("状态页预算卡片", () => {
       // 建议文案由服务端拼进脚本（与 budget.ts 同源）：无预算时页面能直接提示怎么设置。
       // JSON.stringify 会把 "budget" 的双引号转义，故只断言文案主体。
       assert.ok(
-        html.includes("未设预算，可用 expense"),
+        html.includes("未设预算，可用 ledger"),
         "页面脚本应内嵌「未设预算」建议文案（与 UNSET_BUDGET_SUGGESTION 同源）",
       );
     } finally {
