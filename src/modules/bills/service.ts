@@ -1,11 +1,12 @@
 import type { DatabaseSync } from "node:sqlite";
-import { DATE_RE, TIME_RE, instantToLocalDate, nowIso, todayIso } from "../../time.js";
+import { DATE_RE, isDate, TIME_RE, instantToLocalDate, nowIso, todayIso } from "../../time.js";
 import type { Recurrence } from "../../core/recurrence.js";
-import { newId } from "../../core/settings.js";
+import { ensureProfile, newId } from "../../core/settings.js";
 import { errorMessage, type ToolContext } from "../../core/registry.js";
 import {
   addExpenseChecked,
   centsToYuan,
+  getLedger,
   getVisibleLedger,
   normalizeCategory,
   writableLedgers,
@@ -222,9 +223,12 @@ export function createBill(
   const category = assertCategory(db, profileId, input.category);
   assertWritableLedger(db, profileId, input.ledgerId);
   const note = assertNote(input.note);
-  if (!DATE_RE.test(input.startDate)) throw new Error(`日期不合法: ${input.startDate}`);
+  if (!DATE_RE.test(input.startDate) || !isDate(input.startDate)) {
+    throw new Error(`日期不合法: ${input.startDate}`);
+  }
   if (!TIME_RE.test(input.time)) throw new Error(`时刻不合法: ${input.time}`);
 
+  ensureProfile(db, profileId);
   const schedule = input.autoRemind
     ? createSchedule(db, profileId, scheduleInputOf({ ...input, name }))
     : null;
@@ -325,6 +329,7 @@ export function resumeBill(db: DatabaseSync, profileId: string, id: string): Bil
   const bill = getBill(db, profileId, id);
   if (bill === undefined) throw new Error(`周期账不存在: ${id}`);
   if (bill.status === "active") return bill;
+  assertWritableLedger(db, profileId, bill.ledger_id);
   let scheduleId: string | null = null;
   if (bill.auto_remind === 1) {
     const schedule = createSchedule(
@@ -339,9 +344,14 @@ export function resumeBill(db: DatabaseSync, profileId: string, id: string): Bil
     );
     scheduleId = schedule.id;
   }
-  db.prepare(
-    "UPDATE recurring_bills SET status = 'active', schedule_id = ?, updated_at = ? WHERE id = ?",
-  ).run(scheduleId, nowIso(), id);
+  try {
+    db.prepare(
+      "UPDATE recurring_bills SET status = 'active', schedule_id = ?, updated_at = ? WHERE id = ?",
+    ).run(scheduleId, nowIso(), id);
+  } catch (e) {
+    if (scheduleId !== null) deleteSchedule(db, profileId, scheduleId);
+    throw e;
+  }
   return getBill(db, profileId, id) as BillRow;
 }
 
@@ -383,7 +393,8 @@ export function recordBillPayment(
     spentOn: period,
     clientToken: billRequestId(bill.id, period),
   });
-  return { entry: result.entry, reused: result.reused, ledger, period };
+  const actualLedger = result.reused ? (getLedger(db, result.entry.ledger_id) ?? ledger) : ledger;
+  return { entry: result.entry, reused: result.reused, ledger: actualLedger, period };
 }
 
 export interface PayOutcome extends RecordOutcome {
@@ -393,12 +404,66 @@ export interface PayOutcome extends RecordOutcome {
 }
 
 /**
+ * 该周期账最近一次已入账（或已完成）且到期日 <= today 的期次：
+ * 用于 `pay` 未传 `date` 时防重复扣到下一期。如果今天刚交完当期（或刚完成 11-10 那期、
+ * 且当天再次说「交了」），`open[0]` 会是下个月 `12-10`；此时命中最近已交期次并返回
+ * `reused: true`（「已处理」），而不是默默把下个月交掉。
+ */
+function recentlyPaidDuePeriod(
+  db: DatabaseSync,
+  bill: BillRow,
+  schedule: ScheduleRow | null,
+  today: string,
+): string | null {
+  // 1) 查该周期账在 <= today 里最新一笔通过 bill 幂等键入账的记录
+  const prefix = `bill:${bill.id}:`;
+  const latestExpense = db
+    .prepare(
+      `SELECT client_token, created_at FROM expenses
+       WHERE created_by_profile = ? AND substr(client_token, 1, ?) = ?
+       ORDER BY created_at DESC, id DESC LIMIT 1`,
+    )
+    .get(bill.profile_id, prefix.length, prefix) as
+    | { client_token: string; created_at: string }
+    | undefined;
+  if (latestExpense !== undefined) {
+    const paidPeriod = latestExpense.client_token.slice(prefix.length);
+    const paidDay = instantToLocalDate(latestExpense.created_at);
+    // 当天刚交过（无论当期、迟交还是提前交）再次裸调 pay 视为重复确认同一期；
+    // 若同一天确实要连交两期，请显式传 date。
+    if (paidDay === today) return paidPeriod;
+  }
+  // 2) 若关联日程有 event_at 本地日期 <= today 的 done 发生、且其发生在今天或与今日相邻且无更晚 open，
+  //    但 expenses 可能不是通过上面查到的（保底只匹配存在 expense 的期次）
+  if (schedule !== null) {
+    const doneRow = db
+      .prepare(
+        `SELECT event_at FROM occurrences
+         WHERE schedule_id = ? AND status = 'done'
+         ORDER BY event_at DESC LIMIT 1`,
+      )
+      .get(schedule.id) as { event_at: string } | undefined;
+    if (doneRow !== undefined) {
+      const doneDate = instantToLocalDate(doneRow.event_at);
+      if (doneDate <= today) {
+        const exp = db
+          .prepare("SELECT 1 FROM expenses WHERE created_by_profile = ? AND client_token = ?")
+          .get(bill.profile_id, billRequestId(bill.id, doneDate));
+        if (exp !== undefined && doneDate === today) return doneDate;
+      }
+    }
+  }
+  return null;
+}
+
+/**
  * 「交了」的单次调用：定位期次 → 完成该期提醒（若还开着）→ 按模板入账（幂等）。
  *
  * 期次选择（未显式给 date 时）：
  * 1. 关联日程里**事件日 ≤ 今天**的最早未完成发生（最常见：提醒已到、用户回「交了」）；
- * 2. 没有则取下一个未完成发生（提前交）；
- * 3. 都没有（已完成过 / 无提醒模板）则按今天。
+ * 2. 没有则检查今天是否刚交过当期（若已交过则命中当期返回「已处理」，不误交下一期）；
+ * 3. 否则取下一个未完成发生（提前交）；
+ * 4. 都没有（无提醒模板）则按今天。
  * 显式 date 时期次 = date，并完成该日那次未完成的提醒（若有）。
  */
 export function payBill(
@@ -424,8 +489,20 @@ export function payBill(
     period = date;
     target = open.find((o) => o.date === date);
   } else {
-    target = open.find((o) => o.date <= today) ?? open[0];
-    period = target?.date ?? today;
+    const dueNow = open.find((o) => o.date <= today);
+    if (dueNow !== undefined) {
+      target = dueNow;
+      period = dueNow.date;
+    } else {
+      const recentPaid = recentlyPaidDuePeriod(db, bill, schedule, today);
+      if (recentPaid !== null) {
+        period = recentPaid;
+        target = undefined;
+      } else {
+        target = open[0];
+        period = target?.date ?? today;
+      }
+    }
   }
   // 先入账再完成：入账失败（账本被归档/转走）时提醒保持未完成，用户修好后还能再说一次「交了」
   const recorded = recordBillPayment(db, ctx, bill, period);

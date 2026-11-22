@@ -320,6 +320,30 @@ describe("weather alert_watch：级别与时效过滤", () => {
     }
   });
 
+  it("未知非空级别（如紫色）不写入历史最高级别，不压掉后续红色预警", async () => {
+    const env = makeEnv({}, "default");
+    try {
+      let body = alertBody(alert({ id: "u2", color: { code: "紫色" } }));
+      await withFetch(
+        responderFor(() => ({ body })),
+        async () => {
+          await runAlertWatch();
+          env.db.exec("DELETE FROM cache");
+          body = alertBody(alert({ id: "u2", color: { code: "red" } }));
+          await runAlertWatch();
+        },
+      );
+      const rows = notifications(env, "default");
+      assert.equal(rows.length, 2, "未知级别不得压制后续真实红色预警");
+      assert.deepEqual(
+        rows.map((r) => r.dedupe_key),
+        ["weather.alert:u2:紫色", "weather.alert:u2:红色"],
+      );
+    } finally {
+      cleanupTestEnv(env);
+    }
+  });
+
   it("过期预警跳过：endsAt 早于当前时刻不推，无 endsAt 保留", async (t) => {
     t.mock.timers.enable({ apis: ["Date"] });
     t.mock.timers.setTime(Date.parse("2026-09-18T12:00:00+08:00"));

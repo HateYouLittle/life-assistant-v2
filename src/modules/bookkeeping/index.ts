@@ -8,8 +8,9 @@ import {
   type ToolContext,
   type ToolResult,
 } from "../../core/registry.js";
+import { withTransaction } from "../../core/database.js";
 import { ensureProfile } from "../../core/settings.js";
-import { DATE_RE, todayIso } from "../../time.js";
+import { DATE_RE, isDate, todayIso } from "../../time.js";
 import {
   addExpenseChecked,
   type BudgetStatus,
@@ -170,12 +171,24 @@ function ledgerBudget(args: Record<string, unknown>, ctx: ToolContext): ToolResu
             (existing) =>
               existing !== category && normalizeCategory(db, ctx.profileId, existing) === category,
           );
-  if (args.clear === true) {
-    let removed = clearBudget(db, ledgerId, category);
-    if (normalized) removed = clearBudget(db, ledgerId, rawCategory) || removed;
-    for (const alias of sameScopeAliases) {
-      removed = clearBudget(db, ledgerId, alias) || removed;
+  if (args.clear === true && args.amount !== undefined) {
+    return fail("clear 与 amount 不能同时传入");
+  }
+  const amount = args.amount as number | undefined;
+  if (args.clear === true || amount !== undefined) {
+    if (ledger.archived_at !== null) {
+      return fail(`账本已归档: ${ledger.name}`);
     }
+  }
+  if (args.clear === true) {
+    const removed = withTransaction(db, () => {
+      let deleted = clearBudget(db, ledgerId, category);
+      if (normalized) deleted = clearBudget(db, ledgerId, rawCategory) || deleted;
+      for (const alias of sameScopeAliases) {
+        deleted = clearBudget(db, ledgerId, alias) || deleted;
+      }
+      return deleted;
+    });
     return okJson({
       已清除: {
         账本: ledger.name,
@@ -185,14 +198,16 @@ function ledgerBudget(args: Record<string, unknown>, ctx: ToolContext): ToolResu
       ...normalizedHint,
     });
   }
-  const amount = args.amount as number | undefined;
   if (amount !== undefined) {
-    if (!Number.isFinite(amount) || amount <= 0 || amount > 1_000_000) {
+    const cents = Math.round(amount * 100);
+    if (!Number.isFinite(amount) || amount <= 0 || amount > 1_000_000 || cents <= 0) {
       return fail(`金额不合法: ${String(amount)}`);
     }
-    if (normalized) clearBudget(db, ledgerId, rawCategory);
-    for (const alias of sameScopeAliases) clearBudget(db, ledgerId, alias);
-    const row = setBudget(db, ledgerId, category, Math.round(amount * 100));
+    const row = withTransaction(db, () => {
+      if (normalized) clearBudget(db, ledgerId, rawCategory);
+      for (const alias of sameScopeAliases) clearBudget(db, ledgerId, alias);
+      return setBudget(db, ledgerId, category, cents);
+    });
     return okJson({
       已设置: {
         账本: ledger.name,
@@ -250,7 +265,7 @@ export function bookkeepingLedgerTool(args: Record<string, unknown>, ctx: ToolCo
  *   「月内且不早于 from」的越界区间（month + to 更会得到反向区间、静默 0 笔），
  *   而 summary 整体走 monthRange、静默忽略 from/to —— 同一工具两个 action 结论相反。
  * - `from > to` 显式报错，不当成「查不到」。
- * - `defaults` 只用于 summary **完全没指定** from/to 时的默认（月初 → 今天）；list 不传任何
+ * - `defaults` 只用于 summary **完全没指定** from/to 时的默认（本自然月全月）；list 不传任何
  *   参数时仍是不限区间的全量查询，不能给默认区间（那会把历史账目藏掉）。
  * - defaults 必须**整体**套用，不能逐边兜底（`from ?? defaults.from` / `to ?? defaults.to`）：
  *   逐边兜底会让只给 from 的 summary 被补上 to=今天，只给 to 的被补上 from=月初，于是同一句
@@ -269,6 +284,12 @@ function expenseRange(
       throw new Error("month 与 from/to 不能同时指定（month 已给出整月区间，二选一）");
     }
     return monthRange(month);
+  }
+  if (from !== undefined && !isDate(from)) {
+    throw new Error(`日期不合法: ${from}`);
+  }
+  if (to !== undefined && !isDate(to)) {
+    throw new Error(`日期不合法: ${to}`);
   }
   // defaults 整体套用：半边给参就保持半边语义，与 list 完全一致。
   const range =
@@ -342,9 +363,9 @@ function expenseAdd(args: Record<string, unknown>, ctx: ToolContext): ToolResult
     if (resolved.ledger === null) return fail(noDefaultLedgerMessage("add", resolved.candidates));
     ledger = resolved.ledger;
   }
-  if (!Number.isFinite(amount) || amount <= 0 || amount > 1_000_000)
-    return fail(`金额不合法: ${String(amount)}`);
   const cents = Math.round(amount * 100);
+  if (!Number.isFinite(amount) || amount <= 0 || amount > 1_000_000 || cents <= 0)
+    return fail(`金额不合法: ${String(amount)}`);
   const result = addExpenseChecked(db, ctx.profileId, {
     ledgerId: ledger.id,
     amountCents: cents,
@@ -528,6 +549,7 @@ function expenseUpdate(args: Record<string, unknown>, ctx: ToolContext): ToolRes
   if (existing === undefined) return fail(`账目不存在: ${id}`);
   const ledger = getVisibleLedger(db, existing.ledger_id, ctx.profileId);
   if (ledger === undefined) return fail(`账本不存在: ${existing.ledger_id}`);
+  if (ledger.archived_at !== null) return fail(`账本已归档: ${ledger.name}`);
   const amount = args.amount as number | undefined;
   const category = args.category as string | undefined;
   const note = args.note as string | undefined;
@@ -538,10 +560,11 @@ function expenseUpdate(args: Record<string, unknown>, ctx: ToolContext): ToolRes
   const patch: ExpensePatch = {};
   if (amount !== undefined) {
     // 元 → 分：与 add 同口径（0.01 元起、上限 100 万元），非法值在进入 service 前拦下
-    if (!Number.isFinite(amount) || amount <= 0 || amount > 1_000_000) {
+    const cents = Math.round(amount * 100);
+    if (!Number.isFinite(amount) || amount <= 0 || amount > 1_000_000 || cents <= 0) {
       return fail(`金额不合法: ${String(amount)}`);
     }
-    patch.amountCents = Math.round(amount * 100);
+    patch.amountCents = cents;
   }
   if (category !== undefined) patch.category = category;
   if (note !== undefined) patch.note = note;
@@ -569,8 +592,12 @@ function expenseDelete(args: Record<string, unknown>, ctx: ToolContext): ToolRes
   const existing = getExpense(db, id);
   if (existing === undefined) return fail(`账目不存在: ${id}`);
   // 先按该笔所属账本判断可见性：不可见账本下的账目一并以「账本不存在」处理
-  if (getVisibleLedger(db, existing.ledger_id, ctx.profileId) === undefined) {
+  const ledger = getVisibleLedger(db, existing.ledger_id, ctx.profileId);
+  if (ledger === undefined) {
     return fail(`账本不存在: ${existing.ledger_id}`);
+  }
+  if (ledger.archived_at !== null) {
+    return fail(`账本已归档: ${ledger.name}`);
   }
   const entry = deleteExpense(db, id);
   return okJson({
@@ -687,7 +714,7 @@ registerModule({
     {
       name: "expense",
       description:
-        "支出记账：add 记一笔（amount 元必填；ledger_id 可选，缺省按「默认账本 → 唯一可写账本」解析；可选 category/note/date/request_id；记账不发推送通知；未显式传 category 时回执附「常用分类」）；list 明细（可按 month/from/to/by 过滤）；summary 汇总（按分类与记账人；不传区间默认本自然月全月）；update 更正一笔（id + amount/category/note/date 至少一个，只改显式传入的字段）；delete 删除记错的一笔（id 从 list 获取）；export 导出 CSV（可选 ledger_id 与 month，默认当月；表头「日期,账本,分类,金额(元),备注,记账人」，UTF-8 BOM；单次上限 2000 行，超出时 已截断=true 并给出总行数）；set_default_ledger 设置/查看默认账本（传 ledger_id 设置，不传则返回当前默认账本）；categories 列出分类字典（标准名+别名+近 90 天笔数/金额，字典为空时即近 90 天实际用过的分类）；category_alias 维护别名（category + alias 添加，remove=true 删除；别名命中后 add/update 会自动归一成标准名，未知分类仍按自由文本保存）。list 支持 offset 分页（回执带 已返回/偏移/匹配总数/还有更多）。仅能操作当前 Profile 可见的账本（家庭账本或自己的个人账本）。幂等：add 传 request_id 后，同一人用同一个 request_id 重试不会重复记账，返回原记录并附「已存在: true」。CSV 导出对以 = + - @ 或制表符/回车开头的文本单元格做公式注入中和。month 与 from/to 互斥（同时传会报错）；from/to 只给一边就是半边区间（只给 from = [from, 将来)，只给 to = (过去, to]），两个 action 口径一致；默认区间只在 month/from/to **都不传**时生效（summary 默认「月初→今天」，list 不传时不限区间）。金额只支持支出，单位为元。各 action 只接受自己的参数：传其它 action 的字段（如 export 传 by/limit、add 传 ledger 简写）会明确报错，不静默忽略。",
+        "支出记账：add 记一笔（amount 元必填；ledger_id 可选，缺省按「默认账本 → 唯一可写账本」解析；可选 category/note/date/request_id；记账不发推送通知；未显式传 category 时回执附「常用分类」）；list 明细（可按 month/from/to/by 过滤）；summary 汇总（按分类与记账人；不传区间默认本自然月全月）；update 更正一笔（id + amount/category/note/date 至少一个，只改显式传入的字段）；delete 删除记错的一笔（id 从 list 获取）；export 导出 CSV（可选 ledger_id 与 month，默认当月；表头「日期,账本,分类,金额(元),备注,记账人」，UTF-8 BOM；单次上限 2000 行，超出时 已截断=true 并给出总行数）；set_default_ledger 设置/查看默认账本（传 ledger_id 设置，不传则返回当前默认账本）；categories 列出分类字典（标准名+别名+近 90 天笔数/金额，字典为空时即近 90 天实际用过的分类）；category_alias 维护别名（category + alias 添加，remove=true 删除；别名命中后 add/update 会自动归一成标准名，未知分类仍按自由文本保存）。list 支持 offset 分页（回执带 已返回/偏移/匹配总数/还有更多）。仅能操作当前 Profile 可见的账本（家庭账本或自己的个人账本）。幂等：add 传 request_id 后，同一人用同一个 request_id 重试不会重复记账，返回原记录并附「已存在: true」。CSV 导出对以 = + - @ 或制表符/回车开头的文本单元格做公式注入中和。month 与 from/to 互斥（同时传会报错）；from/to 只给一边就是半边区间（只给 from = [from, 将来)，只给 to = (过去, to]），两个 action 口径一致；默认区间只在 month/from/to **都不传**时生效（summary 默认「本自然月全月」，list 不传时不限区间）。金额只支持支出，单位为元。各 action 只接受自己的参数：传其它 action 的字段（如 export 传 by/limit、add 传 ledger 简写）会明确报错，不静默忽略。",
       inputSchema: {
         action: expenseDispatch.actionEnum(),
         id: z.string().optional().describe("update/delete 时的账目 id（从 list 获取）"),

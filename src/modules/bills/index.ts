@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { DatabaseSync } from "node:sqlite";
 import { DATE_RE, TIME_RE, instantToLocalDate } from "../../time.js";
-import { findUnknownField, unknownFieldMessage } from "../../core/action-tool.js";
+import { defineActionTool } from "../../core/action-tool.js";
 import { describeRecurrence, type Recurrence } from "../../core/recurrence.js";
 import {
   errorMessage,
@@ -9,10 +9,12 @@ import {
   okJson,
   registerModule,
   type ToolContext,
+  type ToolResult,
 } from "../../core/registry.js";
 import { getLedger, resolveAddLedger } from "../bookkeeping/service.js";
 import {
   registerCompletionHook,
+  registerExpiryExemption,
   registerReminderDecorator,
   type ScheduleRow,
 } from "../schedule/service.js";
@@ -34,41 +36,13 @@ import {
   type RecordOutcome,
 } from "./service.js";
 
-/** 每个 action 接受的字段（其它字段显式拒绝，口径与 expense/notify 一致） */
-const ALLOWED: Record<string, readonly string[]> = {
-  add: [
-    "name",
-    "amount",
-    "category",
-    "ledger_id",
-    "date",
-    "freq",
-    "interval",
-    "time",
-    "remind",
-    "note",
-    "request_id",
-  ],
-  list: ["status"],
-  update: ["id", "name", "amount", "category", "ledger_id", "note"],
-  pause: ["id"],
-  resume: ["id"],
-  pay: ["id", "match", "date"],
-};
-
-function rejectUnknown(args: Record<string, unknown>, action: string): string | null {
-  const allowed = ALLOWED[action];
-  if (allowed === undefined) return null;
-  const unknown = findUnknownField(args, allowed);
-  return unknown === null ? null : unknownFieldMessage(unknown, action);
-}
-
 function amountCents(value: unknown): number {
   const amount = Number(value);
-  if (!Number.isFinite(amount) || amount <= 0 || amount > 1_000_000) {
+  const cents = Math.round(amount * 100);
+  if (!Number.isFinite(amount) || amount <= 0 || amount > 1_000_000 || cents <= 0) {
     throw new Error(`金额不合法: ${String(value)}`);
   }
-  return Math.round(amount * 100);
+  return cents;
 }
 
 function repeatText(bill: BillRow): string {
@@ -137,108 +111,135 @@ function resolveBill(
   return `「${args.match}」匹配到多个周期账：${hits.map((b) => `${b.name}（id=${b.id}）`).join("、")}，请传 id`;
 }
 
-export function billTool(args: Record<string, unknown>, ctx: ToolContext) {
-  try {
-    return billToolInner(args, ctx);
-  } catch (e) {
-    return fail(errorMessage(e));
+function billAdd(args: Record<string, unknown>, ctx: ToolContext): ToolResult {
+  const db = ctx.db;
+  if (typeof args.name !== "string") return fail("add 需要 name（如「话费」）");
+  if (args.amount === undefined) return fail("add 需要 amount（元）");
+  if (typeof args.category !== "string") return fail("add 需要 category（如「通讯」）");
+  // ledger_id 可省略：与 expense add 同口径（默认账本 → 唯一可写账本），不唯一才报错
+  let ledgerId: string;
+  if (typeof args.ledger_id === "string") {
+    ledgerId = args.ledger_id;
+  } else {
+    const resolved = resolveAddLedger(db, ctx.profileId);
+    if (resolved.ledger === null) {
+      const list = resolved.candidates.map((row) => `${row.name}（id=${row.id}）`).join("、");
+      return fail(
+        list === ""
+          ? '当前没有可写账本，请先用 ledger {action:"create", name:"…"} 建一个'
+          : `add 未传 ledger_id，且无法确定默认账本；当前可写账本：${list}。请传 ledger_id`,
+      );
+    }
+    ledgerId = resolved.ledger.id;
   }
+  if (typeof args.date !== "string") return fail("add 需要 date：下次到期日 YYYY-MM-DD");
+  const recurrence: Recurrence = {
+    freq: (args.freq as Recurrence["freq"] | undefined) ?? "monthly",
+    interval: (args.interval as number | undefined) ?? 1,
+  };
+  const { bill, existed } = createBill(
+    db,
+    ctx.profileId,
+    {
+      name: args.name,
+      amountCents: amountCents(args.amount),
+      category: args.category,
+      ledgerId,
+      startDate: args.date,
+      recurrence,
+      time: (args.time as string | undefined) ?? "09:00",
+      autoRemind: args.remind !== false,
+      note: (args.note as string | undefined) ?? null,
+    },
+    typeof args.request_id === "string" ? args.request_id : null,
+  );
+  return okJson({ 已创建: billView(db, bill), ...(existed ? { 已存在: true } : {}) });
 }
 
-function billToolInner(args: Record<string, unknown>, ctx: ToolContext) {
-  const action = String(args.action);
+function billList(args: Record<string, unknown>, ctx: ToolContext): ToolResult {
+  const status = (args.status as "active" | "paused" | "all" | undefined) ?? "active";
+  const rows = listBills(ctx.db, ctx.profileId, status);
+  return okJson({ 周期账: rows.map((b) => billView(ctx.db, b)), 数量: rows.length });
+}
+
+function billUpdate(args: Record<string, unknown>, ctx: ToolContext): ToolResult {
+  if (typeof args.id !== "string") return fail("update 需要 id");
+  const patch: BillPatch = {};
+  if (args.name !== undefined) patch.name = String(args.name);
+  if (args.amount !== undefined) patch.amountCents = amountCents(args.amount);
+  if (args.category !== undefined) patch.category = String(args.category);
+  if (args.ledger_id !== undefined) patch.ledgerId = String(args.ledger_id);
+  if (args.note !== undefined) patch.note = args.note === null ? null : String(args.note);
+  if (Object.keys(patch).length === 0) return fail("没有提供要更新的字段");
+  return okJson({ 已更新: billView(ctx.db, updateBill(ctx.db, ctx.profileId, args.id, patch)) });
+}
+
+function billPause(args: Record<string, unknown>, ctx: ToolContext): ToolResult {
+  if (typeof args.id !== "string") return fail("pause 需要 id");
+  const bill = pauseBill(ctx.db, ctx.profileId, args.id);
+  return okJson({
+    已停用: billView(ctx.db, bill),
+    说明: "不会再产生提醒；历史入账记录保留不动",
+  });
+}
+
+function billResume(args: Record<string, unknown>, ctx: ToolContext): ToolResult {
+  if (typeof args.id !== "string") return fail("resume 需要 id");
+  return okJson({ 已恢复: billView(ctx.db, resumeBill(ctx.db, ctx.profileId, args.id)) });
+}
+
+function billPay(args: Record<string, unknown>, ctx: ToolContext): ToolResult {
   const db = ctx.db;
-  const rejected = rejectUnknown(args, action);
-  if (rejected !== null) return fail(rejected);
-  switch (action) {
-    case "add": {
-      if (typeof args.name !== "string") return fail("add 需要 name（如「话费」）");
-      if (args.amount === undefined) return fail("add 需要 amount（元）");
-      if (typeof args.category !== "string") return fail("add 需要 category（如「通讯」）");
-      // ledger_id 可省略：与 expense add 同口径（默认账本 → 唯一可写账本），不唯一才报错
-      let ledgerId: string;
-      if (typeof args.ledger_id === "string") {
-        ledgerId = args.ledger_id;
-      } else {
-        const resolved = resolveAddLedger(db, ctx.profileId);
-        if (resolved.ledger === null) {
-          const list = resolved.candidates.map((row) => `${row.name}（id=${row.id}）`).join("、");
-          return fail(
-            list === ""
-              ? '当前没有可写账本，请先用 ledger {action:"create", name:"…"} 建一个'
-              : `add 未传 ledger_id，且无法确定默认账本；当前可写账本：${list}。请传 ledger_id`,
-          );
-        }
-        ledgerId = resolved.ledger.id;
-      }
-      if (typeof args.date !== "string") return fail("add 需要 date：下次到期日 YYYY-MM-DD");
-      const recurrence: Recurrence = {
-        freq: (args.freq as Recurrence["freq"] | undefined) ?? "monthly",
-        interval: (args.interval as number | undefined) ?? 1,
-      };
-      const { bill, existed } = createBill(
-        db,
-        ctx.profileId,
-        {
-          name: args.name,
-          amountCents: amountCents(args.amount),
-          category: args.category,
-          ledgerId,
-          startDate: args.date,
-          recurrence,
-          time: (args.time as string | undefined) ?? "09:00",
-          autoRemind: args.remind !== false,
-          note: (args.note as string | undefined) ?? null,
-        },
-        typeof args.request_id === "string" ? args.request_id : null,
-      );
-      return okJson({ 已创建: billView(db, bill), ...(existed ? { 已存在: true } : {}) });
-    }
-    case "list": {
-      const status = (args.status as "active" | "paused" | "all" | undefined) ?? "active";
-      const rows = listBills(db, ctx.profileId, status);
-      return okJson({ 周期账: rows.map((b) => billView(db, b)), 数量: rows.length });
-    }
-    case "update": {
-      if (typeof args.id !== "string") return fail("update 需要 id");
-      const patch: BillPatch = {};
-      if (args.name !== undefined) patch.name = String(args.name);
-      if (args.amount !== undefined) patch.amountCents = amountCents(args.amount);
-      if (args.category !== undefined) patch.category = String(args.category);
-      if (args.ledger_id !== undefined) patch.ledgerId = String(args.ledger_id);
-      if (args.note !== undefined) patch.note = args.note === null ? null : String(args.note);
-      if (Object.keys(patch).length === 0) return fail("没有提供要更新的字段");
-      return okJson({ 已更新: billView(db, updateBill(db, ctx.profileId, args.id, patch)) });
-    }
-    case "pause": {
-      if (typeof args.id !== "string") return fail("pause 需要 id");
-      const bill = pauseBill(db, ctx.profileId, args.id);
-      return okJson({
-        已停用: billView(db, bill),
-        说明: "不会再产生提醒；历史入账记录保留不动",
-      });
-    }
-    case "resume": {
-      if (typeof args.id !== "string") return fail("resume 需要 id");
-      return okJson({ 已恢复: billView(db, resumeBill(db, ctx.profileId, args.id)) });
-    }
-    case "pay": {
-      const bill = resolveBill(db, ctx.profileId, args);
-      if (typeof bill === "string") return okJson({ 结果: "未找到", 说明: bill });
-      const outcome = payBill(db, ctx, bill, typeof args.date === "string" ? args.date : null);
-      return okJson({
-        结果: outcome.reused ? "已处理" : "已入账",
-        ...(outcome.reused
-          ? { 说明: `「${bill.name}」${outcome.period} 那期之前已入账，未重复记` }
-          : {}),
-        周期账: bill.name,
-        入账: recordView(outcome),
-        已完成提醒: outcome.completedOccurrence !== null,
-        下次到期: nextDueDate(db, bill),
-      });
-    }
-    default:
-      return fail(`未知 action: ${action}`);
+  const bill = resolveBill(db, ctx.profileId, args);
+  if (typeof bill === "string") return okJson({ 结果: "未找到", 说明: bill });
+  const outcome = payBill(db, ctx, bill, typeof args.date === "string" ? args.date : null);
+  return okJson({
+    结果: outcome.reused ? "已处理" : "已入账",
+    ...(outcome.reused
+      ? { 说明: `「${bill.name}」${outcome.period} 那期之前已入账，未重复记` }
+      : {}),
+    周期账: bill.name,
+    入账: recordView(outcome),
+    已完成提醒: outcome.completedOccurrence !== null,
+    下次到期: nextDueDate(db, bill),
+  });
+}
+
+/** 每个 action 接受的字段（其它字段显式拒绝，口径与 expense/notify/schedule 一致） */
+const billDispatch = defineActionTool({
+  actions: {
+    add: {
+      fields: [
+        "name",
+        "amount",
+        "category",
+        "ledger_id",
+        "date",
+        "freq",
+        "interval",
+        "time",
+        "remind",
+        "note",
+        "request_id",
+      ],
+      handler: billAdd,
+    },
+    list: { fields: ["status"], handler: billList },
+    update: {
+      fields: ["id", "name", "amount", "category", "ledger_id", "note"],
+      handler: billUpdate,
+    },
+    pause: { fields: ["id"], handler: billPause },
+    resume: { fields: ["id"], handler: billResume },
+    pay: { fields: ["id", "match", "date"], handler: billPay },
+  },
+});
+
+export function billTool(args: Record<string, unknown>, ctx: ToolContext): ToolResult {
+  try {
+    return billDispatch.handler(args, ctx);
+  } catch (e) {
+    return fail(errorMessage(e));
   }
 }
 
@@ -256,6 +257,7 @@ function decorate(db: DatabaseSync, schedule: ScheduleRow) {
 }
 
 registerReminderDecorator(decorate);
+registerExpiryExemption((db, scheduleId) => billBySchedule(db, scheduleId) !== undefined);
 
 /**
  * schedule complete（单次，含 match/recent）完成的是周期账提醒时，
@@ -287,7 +289,7 @@ registerModule({
         "pay 一步完成「交了」：标记该期提醒完成并按模板金额/分类/账本入账，同一期重复调用只入一笔（返回 已处理）。" +
         "用户回「交了」时也可直接用 schedule complete {match|recent}，完成周期账提醒会自动入账。",
       inputSchema: {
-        action: z.enum(["add", "list", "update", "pause", "resume", "pay"]),
+        action: billDispatch.actionEnum(),
         id: z.string().optional().describe("update/pause/resume/pay：模板 id"),
         name: z.string().min(1).max(40).optional().describe("名称，如「话费」「视频会员」"),
         amount: z.number().positive().max(1_000_000).optional().describe("每期金额（元）"),

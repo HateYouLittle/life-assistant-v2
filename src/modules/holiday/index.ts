@@ -6,6 +6,7 @@ import {
   dayType,
   ensureYears,
   holidayDayName,
+  holidayLookupYears,
   holidayPeriods,
   holidayYearsNeedingData,
   holidayYearsReady,
@@ -56,7 +57,7 @@ export async function runWorkdayWatch(at?: DateTime): Promise<void> {
   const rt = runtime();
   const db = rt.db;
   // 业务日锚定参考时刻：下面的「今天补班 / 假期临近 / 假期最后一天」与 dedupeKey 都用它。
-  const today = (at ?? now()).toISODate() ?? todayIso();
+  const today = (at ?? now()).setZone(TZ).toISODate() ?? todayIso();
   const todayType = dayType(db, today);
   if (todayType === "unknown") return;
 
@@ -146,12 +147,19 @@ export async function runWorkdayWatch(at?: DateTime): Promise<void> {
 function monthMissingYears(db: DatabaseSync, month: string): number[] {
   const first = DateTime.fromISO(`${month}-01`, { zone: TZ });
   if (!first.isValid) return [];
-  const missing = new Set<number>();
+  const needed = new Set<number>();
   for (let day = 1; day <= (first.daysInMonth ?? 31); day += 1) {
     const date = `${month}-${String(day).padStart(2, "0")}`;
-    for (const year of holidayYearsNeedingData(db, date)) missing.add(year);
+    for (const year of holidayLookupYears(date)) needed.add(year);
   }
-  return [...missing].sort((a, b) => a - b);
+  const missing: number[] = [];
+  for (const year of [...needed].sort((a, b) => a - b)) {
+    const meta = db.prepare("SELECT status FROM cn_holiday_years WHERE year = ?").get(year) as
+      | { status: string }
+      | undefined;
+    if (meta?.status !== "ready") missing.push(year);
+  }
+  return missing;
 }
 
 function nextAction(_args: Record<string, unknown>, ctx: ToolContext): ToolResult {
@@ -201,15 +209,13 @@ function monthAction(args: Record<string, unknown>, ctx: ToolContext): ToolResul
   // （12-25~12-31，元旦假期/调休）的权威数据放在下一年度文件里，2026-12 在
   // 「2026 ready、2027 未就绪」时既没有行、也不该被当成「当月无法定节假日/调休安排」
   // （肯定式错答），必须点名真正缺失的 2027。
-  if (rows.length === 0) {
-    const missingYears = monthMissingYears(db, month);
-    if (missingYears.length > 0) {
-      return okJson({
-        月份: month,
-        安排: `未知（${missingYears.join("/")} 年节假日数据未就绪，不猜测）`,
-        数据覆盖年份: holidayYearsReady(db),
-      });
-    }
+  const missingYears = monthMissingYears(db, month);
+  if (rows.length === 0 && missingYears.length > 0) {
+    return okJson({
+      月份: month,
+      安排: `未知（${missingYears.join("/")} 年节假日数据未就绪，不猜测）`,
+      数据覆盖年份: holidayYearsReady(db),
+    });
   }
   const table = rows.map((r) => [r.date, r.day_type === "holiday" ? "休息" : "上班", r.name]);
   return okJson({
@@ -218,6 +224,11 @@ function monthAction(args: Record<string, unknown>, ctx: ToolContext): ToolResul
       table.length > 0
         ? { columns: ["日期", "类型", "名称"], rows: table }
         : "当月无法定节假日/调休安排",
+    ...(missingYears.length > 0
+      ? {
+          提示: `部分跨年日期所属年度（${missingYears.join("/")}）节假日数据尚未就绪，可能存在未列出的安排`,
+        }
+      : {}),
     数据覆盖年份: holidayYearsReady(db),
   });
 }
@@ -268,7 +279,11 @@ export async function holidayTool(
   args: Record<string, unknown>,
   ctx: ToolContext,
 ): Promise<ToolResult> {
-  return await holidayDispatch.handler(args, ctx);
+  try {
+    return await holidayDispatch.handler(args, ctx);
+  } catch (e) {
+    return fail(errorMessage(e));
+  }
 }
 
 registerModule({

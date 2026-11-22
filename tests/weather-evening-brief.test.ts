@@ -423,4 +423,23 @@ describe("weather evening_brief：去重、过期与降级", () => {
       cleanupTestEnv(env);
     }
   });
+
+  it("预报失败且无日程/假期/记账时，不发布空白晚报", async () => {
+    const env = makeTestEnv(ENV);
+    try {
+      await withMockFetch(
+        (url) => {
+          if (url.includes("/geo/v2/city/lookup")) return GEO;
+          if (url.includes("/weather/v1/daily")) throw new Error("HTTP 503");
+          throw new Error(`unexpected url ${url}`);
+        },
+        async () => {
+          await runEveningBrief();
+        },
+      );
+      assert.equal(eveningRows(env).length, 0, "内容全空时不该发空白晚报通知");
+    } finally {
+      cleanupTestEnv(env);
+    }
+  });
 });

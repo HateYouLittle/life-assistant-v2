@@ -387,6 +387,18 @@ describe("每日自动备份 job", () => {
       cleanupTestEnv(env);
     }
   });
+
+  it("真正备份失败时 rethrow（让 job_runs 记 failed）", async () => {
+    const env = makeTestEnv();
+    try {
+      const job = dailyBackupJob();
+      // 用普通文件占住 backupDir 路径，导致 runBackup 创建备份目录失败
+      writeFileSync(env.config.backupDir, "not-a-directory");
+      await assert.rejects(async () => job.def.handler(now()));
+    } finally {
+      cleanupTestEnv(env);
+    }
+  });
 });
 
 describe("日志轮转 job", () => {

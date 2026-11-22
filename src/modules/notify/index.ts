@@ -9,6 +9,7 @@ import {
   removedChannelError,
   supportedChannels,
 } from "../../core/channels.js";
+import { withTransaction } from "../../core/database.js";
 import { pruneJobRuns } from "../../core/jobs.js";
 import { logger } from "../../core/logger.js";
 import {
@@ -82,7 +83,9 @@ function prefsView(prefs: NotifyPrefs): Record<string, EffectivePref> {
   const kinds = [...new Set([...Object.keys(DEFAULT_KIND_PREFS), ...Object.keys(prefs)])].sort();
   const out: Record<string, EffectivePref> = {};
   for (const kind of kinds) {
-    out[kind] = effectivePref({ ...DEFAULT_KIND_PREFS[kind], ...prefs[kind] });
+    const def = Object.hasOwn(DEFAULT_KIND_PREFS, kind) ? DEFAULT_KIND_PREFS[kind] : undefined;
+    const saved = Object.hasOwn(prefs, kind) ? prefs[kind] : undefined;
+    out[kind] = effectivePref({ ...def, ...saved });
   }
   return out;
 }
@@ -116,19 +119,15 @@ function retryNote(retried: number, skipped: number): string {
 function pullAction(args: Record<string, unknown>, ctx: ToolContext): ToolResult {
   const db = ctx.db;
   const profileId = ctx.profileId;
-  const limit = Math.min((args.limit as number) ?? 20, 100);
+  const limit = clampInt(args.limit, 20, 1, 100);
   const rows = listUnreadNotifications(db, profileId, limit);
   if (rows.length === 0) return ok("没有未读通知");
-  cancelPendingDeliveries(
-    db,
-    profileId,
-    rows.map((r) => r.id),
-  );
-  markNotificationsRead(
-    db,
-    profileId,
-    rows.map((r) => r.id),
-  );
+  const ids = rows.map((r) => r.id);
+  const { sending } = withTransaction(db, () => {
+    const cancelResult = cancelPendingDeliveries(db, profileId, ids);
+    markNotificationsRead(db, profileId, ids);
+    return cancelResult;
+  });
   return okJson({
     未读通知: rows.map((r) => ({
       // id 是 cancel 的输入；pull 不回传它会让 notify.cancel 无法从工具输出获得 id。
@@ -141,7 +140,10 @@ function pullAction(args: Record<string, unknown>, ctx: ToolContext): ToolResult
       内容: r.body_md,
     })),
     数量: rows.length,
-    说明: "已标记为已读，对应待投递的主动推送已取消",
+    说明:
+      sending > 0
+        ? `已标记为已读，对应待投递的主动推送已取消（另有 ${sending} 条正在发送中，在途请求无法取消）`
+        : "已标记为已读，对应待投递的主动推送已取消",
   });
 }
 
@@ -201,6 +203,23 @@ function routeAction(args: Record<string, unknown>, ctx: ToolContext): ToolResul
     });
   }
   if (enabled !== undefined) {
+    if (enabled === true) {
+      const current = getPushRoute(db, profileId);
+      if (current === null) return fail("尚未配置推送路由，请先提供 url 或 channel");
+      const channel = findChannel(current.channel);
+      if (channel === null) {
+        const storedName = current.channel?.trim() || "(空)";
+        return fail(removedChannelError(storedName));
+      }
+      if (channel.requiresUrl && current.url === "") {
+        return fail("当前路由尚未配置 url，无法启用推送");
+      }
+      if (channel.requiresSecret && routeSecret(ctx.config, profileId) === undefined) {
+        return fail(
+          `PROFILE_ROUTE_SECRETS_JSON 中没有 profile "${profileId}" 的 secret，无法启用推送`,
+        );
+      }
+    }
     // 必须走 core 的 setPushRouteEnabled：它在启用时会调 requeueRoute，
     // 把路由停用期间落入 fallback 的投递重新入队。直接 setSetting 会让
     // 那批通知永远停在 fallback（状态页只显示计数，用户无从补救）。
@@ -279,7 +298,8 @@ function prefsAction(args: Record<string, unknown>, ctx: ToolContext): ToolResul
     }
     channels = [...new Set(names)];
   }
-  const next: NotifyKindPref = { ...(stored[kind] ?? {}) };
+  const prev = Object.hasOwn(stored, kind) ? stored[kind] : undefined;
+  const next: NotifyKindPref = { ...(prev ?? {}) };
   if (pushRaw !== undefined) next.push = pushRaw;
   if (channels !== undefined) {
     // 空数组 = 清除通道限制；若落成 `channels: []` 会被读回成「没有限制」，
@@ -289,11 +309,12 @@ function prefsAction(args: Record<string, unknown>, ctx: ToolContext): ToolResul
   }
   stored[kind] = next;
   setNotifyPrefs(db, profileId, stored);
-  const merged: NotifyKindPref = { ...DEFAULT_KIND_PREFS[kind], ...next };
+  const def = Object.hasOwn(DEFAULT_KIND_PREFS, kind) ? DEFAULT_KIND_PREFS[kind] : undefined;
+  const merged: NotifyKindPref = { ...def, ...next };
   return okJson({
     已保存: { [kind]: next },
     生效: effectivePref(merged),
-    内置默认: DEFAULT_KIND_PREFS[kind] ?? null,
+    内置默认: def ?? null,
     说明: PREFS_NOTE,
   });
 }
@@ -473,8 +494,11 @@ function cancelAction(args: Record<string, unknown>, ctx: ToolContext): ToolResu
   if (id === undefined) return fail("cancel 需要 id（可从 pull 结果获取）");
   const row = findProfileNotification(db, id, profileId);
   if (row === undefined) return fail(`通知不存在: ${id}`);
-  const { cancelled, sending } = cancelPendingDeliveries(db, profileId, [id]);
-  markNotificationRead(db, id);
+  const { cancelled, sending } = withTransaction(db, () => {
+    const cancelResult = cancelPendingDeliveries(db, profileId, [id]);
+    markNotificationRead(db, id);
+    return cancelResult;
+  });
   // P2-26：旧回执对「已发出 / 没有投递 / 拦不住的在途行 / 重复 cancel」一律回
   // 「已取消…待投递」，agent 会照抄成「已取消推送」，而用户可能已经收到。这里按实际
   // 条数分档回执：取消了 n 条、有没有发出过、有没有拦不住的 sending。

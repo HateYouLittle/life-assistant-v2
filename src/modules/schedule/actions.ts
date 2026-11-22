@@ -206,14 +206,19 @@ export function updateSchedule(
   if (status === "active" && row.status === "done" && row.kind === "todo") {
     throw new Error("已完成的待办不能重新激活");
   }
-  // patch 未显式传 recurrence 时，校验用归一值（存量农历 interval>1 与引擎行为等价，
-  // 不该把这类行卡到连改名都不行）。
+  // patch 未显式传 recurrence 时：
+  // - 若原本就是农历（存量农历脏数据），走完整归一（容忍非 yearly/null/interval>1），不把无关 patch 卡死；
+  // - 若本次从 solar→lunar 且没传 recurrence：只收敛 interval（与下方 storedRecurrence 的 collapseLunarInterval
+  //   一致，见 N9 用例），绝不伪造 yearly 去掩盖原本是 daily/monthly/null 的规则！
+  const recurrenceForValidation =
+    patch.recurrence !== undefined
+      ? merged.recurrence
+      : row.calendar === "lunar"
+        ? normalizeInheritedRecurrence(merged.calendar, merged.recurrence)
+        : collapseLunarInterval(merged.calendar, merged.recurrence);
   validateScheduleInput({
     ...merged,
-    recurrence:
-      patch.recurrence === undefined
-        ? normalizeInheritedRecurrence(merged.calendar, merged.recurrence)
-        : merged.recurrence,
+    recurrence: recurrenceForValidation,
   });
   // 落库前的农历 interval 收口（写入侧单一收口，见 core/recurrence.ts）：
   // **只有本次 patch 新造出「农历+interval>1」的行**（solar→lunar 转换且没显式传
@@ -318,6 +323,9 @@ export function completeSchedule(
   occurrenceKey: string | null,
   opts: CompleteOptions = {},
 ): ScheduleRow {
+  if (occurrenceKey !== null && opts.all === true) {
+    throw new Error("occurrence_key 与 all=true 不能同时传入");
+  }
   const row = getSchedule(db, profileId, id);
   if (row === undefined) throw new Error(`日程不存在: ${id}`);
   if (row.status !== "active") throw new Error(`日程当前状态为 ${row.status}，无需完成`);
@@ -330,70 +338,69 @@ export function completeSchedule(
         "可用 occurrence 列表从 schedule list 的「待办发生」或 schedule upcoming 获取。",
     );
   }
-  if (occurrenceKey !== null) {
-    const result = db
-      .prepare(
-        `UPDATE occurrences SET status = 'done'
-         WHERE schedule_id = ? AND occurrence_key = ? AND status IN ('pending','notified')`,
-      )
-      .run(id, occurrenceKey);
-    if (result.changes !== 1) throw new Error(`occurrence 不存在或已结束: ${occurrenceKey}`);
-    // 同一事件的所有提醒行一并终结：`<前缀>#0..#4` 每个偏移一行，另有派生行
-    // `:resend` 与 `#esc:N`。只按给定 key 收敛派生行会漏掉兄弟偏移 ——
-    // 用提前 30 分钟那条（#0）完成后，正点那条（#1）仍会再推一次；
-    // 反过来用 #1 完成时，锚在 #0 上的升级阶梯会继续推「仍未完成」。
-    const eventPrefix = eventPrefixOf(occurrenceKey);
-    if (eventPrefix === null) {
-      // 脏 key（不符合 `<前缀>#<序号>` 形态）：退化为只收敛以该 key 为前缀的派生行
-      db.prepare(
-        `UPDATE occurrences SET status = 'done'
-         WHERE schedule_id = ? AND status IN ('pending','notified')
-           AND (occurrence_key = ? || '${RESEND_SUFFIX}'
-                OR substr(occurrence_key, 1, length(?) + ${ESCALATION_SUFFIX.length}) = ? || '${ESCALATION_SUFFIX}')`,
-      ).run(id, occurrenceKey, occurrenceKey, occurrenceKey);
+  withTransaction(db, () => {
+    if (occurrenceKey !== null) {
+      const result = db
+        .prepare(
+          `UPDATE occurrences SET status = 'done'
+           WHERE schedule_id = ? AND occurrence_key = ? AND status IN ('pending','notified')`,
+        )
+        .run(id, occurrenceKey);
+      if (result.changes !== 1) throw new Error(`occurrence 不存在或已结束: ${occurrenceKey}`);
+      // 同一事件的所有提醒行一并终结：`<前缀>#0..#4` 每个偏移一行，另有派生行
+      // `:resend` 与 `#esc:N`。只按给定 key 收敛派生行会漏掉兄弟偏移 ——
+      // 用提前 30 分钟那条（#0）完成后，正点那条（#1）仍会再推一次；
+      // 反过来用 #1 完成时，锚在 #0 上的升级阶梯会继续推「仍未完成」。
+      const eventPrefix = eventPrefixOf(occurrenceKey);
+      if (eventPrefix === null) {
+        // 脏 key（不符合 `<前缀>#<序号>` 形态）：退化为只收敛以该 key 为前缀的派生行
+        db.prepare(
+          `UPDATE occurrences SET status = 'done'
+           WHERE schedule_id = ? AND status IN ('pending','notified')
+             AND (occurrence_key = ? || '${RESEND_SUFFIX}'
+                  OR substr(occurrence_key, 1, length(?) + ${ESCALATION_SUFFIX.length}) = ? || '${ESCALATION_SUFFIX}')`,
+        ).run(id, occurrenceKey, occurrenceKey, occurrenceKey);
+      } else {
+        // 派生 key 都以事件前缀开头；用 substr 前缀比较而不是 LIKE，
+        // 避免 key 中的 %/_ 被当成通配符误伤
+        db.prepare(
+          `UPDATE occurrences SET status = 'done'
+           WHERE schedule_id = ? AND status IN ('pending','notified')
+             AND substr(occurrence_key, 1, ?) = ?`,
+        ).run(id, eventPrefix.length + 1, `${eventPrefix}#`);
+      }
+      // 一次性待办：它只有这一次发生，完成该次就等于完成整条日程（与裸调 complete 对齐）。
+      // 此前这里只把 occurrence 置 done、日程仍停在 active：回执写着「已完成」，但该待办
+      // 永远留在 list 里、再无提醒，用户没有任何收尾入口（裸调 complete 才会转 done）。
+      // 循环日程不能这么做（只完成当前一次、系列继续），损坏的 recurrence_json 按循环处理。
+      if (row.recurrence_json === null && row.kind === "todo") {
+        db.prepare(
+          "UPDATE schedules SET status = 'done', version = version + 1, updated_at = ? WHERE id = ?",
+        ).run(nowIso(), id);
+      }
     } else {
-      // 派生 key 都以事件前缀开头；用 substr 前缀比较而不是 LIKE，
-      // 避免 key 中的 %/_ 被当成通配符误伤
       db.prepare(
         `UPDATE occurrences SET status = 'done'
-         WHERE schedule_id = ? AND status IN ('pending','notified')
-           AND substr(occurrence_key, 1, ?) = ?`,
-      ).run(id, eventPrefix.length + 1, `${eventPrefix}#`);
+         WHERE schedule_id = ? AND status IN ('pending','notified')`,
+      ).run(id);
+      if (row.kind === "todo") {
+        db.prepare(
+          "UPDATE schedules SET status = 'done', version = version + 1, updated_at = ? WHERE id = ?",
+        ).run(nowIso(), id);
+      }
     }
-    // 一次性待办：它只有这一次发生，完成该次就等于完成整条日程（与裸调 complete 对齐）。
-    // 此前这里只把 occurrence 置 done、日程仍停在 active：回执写着「已完成」，但该待办
-    // 永远留在 list 里、再无提醒，用户没有任何收尾入口（裸调 complete 才会转 done）。
-    // 循环日程不能这么做（只完成当前一次、系列继续），损坏的 recurrence_json 按循环处理。
-    if (row.recurrence_json === null && row.kind === "todo") {
-      db.prepare("UPDATE schedules SET status = 'done', updated_at = ? WHERE id = ?").run(
-        nowIso(),
-        id,
-      );
+    // P2-1 / C-02：all=true 是「结束整个系列」的唯一显式入口，必须对**任意 kind** 真的置终态。
+    // 旧实现只在 kind==='todo' 时置 done，于是生日/纪念日 all=true 后回执写「已完成」而
+    // status 仍是 active —— 下一轮 tick 继续物化下一年（实测 birthday yearly 会重建 2027 那次），
+    // 与工具描述「结束整个系列请显式传 all=true」直接矛盾。终态口径与 P2-2 逐字一致：只有 done。
+    // 裸调 complete（无 key、无 all）不在改动范围：一次性待办的收尾仍走上面 kind==='todo' 的分支。
+    if (opts.all === true) {
+      db.prepare(
+        "UPDATE schedules SET status = 'done', version = version + 1, updated_at = ? WHERE id = ? AND status = 'active'",
+      ).run(nowIso(), id);
     }
-  } else {
-    db.prepare(
-      `UPDATE occurrences SET status = 'done'
-       WHERE schedule_id = ? AND status IN ('pending','notified')`,
-    ).run(id);
-    if (row.kind === "todo") {
-      db.prepare("UPDATE schedules SET status = 'done', updated_at = ? WHERE id = ?").run(
-        nowIso(),
-        id,
-      );
-    }
-  }
-  // P2-1 / C-02：all=true 是「结束整个系列」的唯一显式入口，必须对**任意 kind** 真的置终态。
-  // 旧实现只在 kind==='todo' 时置 done，于是生日/纪念日 all=true 后回执写「已完成」而
-  // status 仍是 active —— 下一轮 tick 继续物化下一年（实测 birthday yearly 会重建 2027 那次），
-  // 与工具描述「结束整个系列请显式传 all=true」直接矛盾。终态口径与 P2-2 逐字一致：只有 done。
-  // 裸调 complete（无 key、无 all）不在改动范围：一次性待办的收尾仍走上面 kind==='todo' 的分支。
-  if (opts.all === true) {
-    db.prepare("UPDATE schedules SET status = 'done', updated_at = ? WHERE id = ?").run(
-      nowIso(),
-      id,
-    );
-  }
-  updateNextRunAt(db, id);
+    updateNextRunAt(db, id);
+  });
   return getSchedule(db, profileId, id) as ScheduleRow;
 }
 
@@ -578,10 +585,27 @@ export function snoozeSchedule(
     newDue = next;
   }
   const dueAt = newDue.toUTC().toISO() as string;
+  const eventPrefix = eventPrefixOf(target.occurrence_key);
   withTransaction(db, () => {
     db.prepare(
       "UPDATE occurrences SET due_at = ?, status = 'pending' WHERE schedule_id = ? AND occurrence_key = ?",
     ).run(dueAt, id, target.occurrence_key);
+    if (eventPrefix !== null) {
+      db.prepare(
+        `UPDATE occurrences SET status = 'cancelled'
+         WHERE schedule_id = ? AND status = 'pending' AND occurrence_key != ?
+           AND substr(occurrence_key, 1, ?) = ?
+           AND (substr(occurrence_key, -length(?)) = ? OR instr(occurrence_key, ?) > 0)`,
+      ).run(
+        id,
+        target.occurrence_key,
+        eventPrefix.length + 1,
+        `${eventPrefix}#`,
+        RESEND_SUFFIX,
+        RESEND_SUFFIX,
+        ESCALATION_SUFFIX,
+      );
+    }
     touchSchedule(db, id);
     updateNextRunAt(db, id);
   });

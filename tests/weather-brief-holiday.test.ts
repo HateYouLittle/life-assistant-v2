@@ -69,10 +69,6 @@ function dayOffset(n: number): string {
   return DateTime.fromISO(todayIso(), { zone: TZ }).plus({ days: n }).toISODate() ?? "";
 }
 
-function mmdd(date: string): string {
-  return date.slice(5);
-}
-
 /**
  * 种入一段连续假期。year 一律取今天所在年：importYear 只写元数据与日期行，
  * dayType(今天) 由此拿到 ready 年份（跨年夹具也能按行命中，不受影响）。

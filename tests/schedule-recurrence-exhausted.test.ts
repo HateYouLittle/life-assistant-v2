@@ -149,7 +149,20 @@ describe("P2-6 until/count 耗尽后的终态收口", () => {
       }
 
       assert.equal(reminders(env).length, 4, "两次提醒及各自的晚间追提醒都必须照常发出");
-      assert.equal(statusOf(env, created.id), "done", "until 到期且无 pending 应收敛到终态 done");
+      assert.equal(
+        statusOf(env, created.id),
+        "active",
+        "notified 的待办尚未完成或过期，仍应保持 active（H8）",
+      );
+
+      // 跨午夜后由 expireStaleRecurringTodos 作废过期未完成行，随后收尾置 done
+      advance(t, "2026-10-22T09:00:00+08:00");
+      await tickSchedules(T("2026-10-22T09:00:00+08:00"), envServices(env), env.db);
+      assert.equal(
+        statusOf(env, created.id),
+        "done",
+        "until 到期且无 pending/notified 应收敛到终态 done",
+      );
       assert.equal(nextRunAt(env, created.id), null);
 
       const active = payload<{ 日程: { id: string }[]; 数量: number }>(
@@ -167,7 +180,7 @@ describe("P2-6 until/count 耗尽后的终态收口", () => {
       assert.equal(doneRow?.重复, "每天（至 2026-10-21）", "终态行的「重复」栏仍要带 until");
 
       // 收尾后不得复活：再物化/再 tick 都不产生新 occurrence
-      await tickSchedules(T("2026-10-22T09:00:00+08:00"), envServices(env), env.db);
+      await tickSchedules(T("2026-10-22T10:00:00+08:00"), envServices(env), env.db);
       assert.deepEqual(occurrenceKeys(env, created.id), [
         `${D}T18:00#0`,
         `${D}T18:00#0:resend`,
@@ -203,7 +216,11 @@ describe("P2-6 until/count 耗尽后的终态收口", () => {
       advance(t, `${D}T20:00:30+08:00`);
       await tickSchedules(T(`${D}T20:00:30+08:00`), envServices(env), env.db);
       assert.equal(reminders(env).length, 2, "晚间追提醒发出");
-      assert.equal(statusOf(env, created.id), "done", "提醒发完且无 pending，才收尾");
+      assert.equal(statusOf(env, created.id), "active", "notified 未完成前仍可 complete");
+
+      advance(t, "2026-10-21T00:05:00+08:00");
+      await tickSchedules(T("2026-10-21T00:05:00+08:00"), envServices(env), env.db);
+      assert.equal(statusOf(env, created.id), "done", "过期作废且无 pending/notified，才收尾");
     } finally {
       cleanupTestEnv(env);
     }
@@ -240,9 +257,16 @@ describe("P2-6 until/count 耗尽后的终态收口", () => {
         await tickSchedules(T(at), envServices(env), env.db);
       }
       assert.equal(reminders(env).length, 4, "两次提醒及晚间追提醒都必须发出");
-      assert.equal(statusOf(env, created.id), "done", "count 用尽且无 pending 应收敛到 done");
+      assert.equal(statusOf(env, created.id), "active", "notified 未完成前仍保持 active");
 
+      advance(t, "2026-10-23T09:00:00+08:00");
       await tickSchedules(T("2026-10-23T09:00:00+08:00"), envServices(env), env.db);
+      assert.equal(
+        statusOf(env, created.id),
+        "done",
+        "count 用尽且无 pending/notified 应收敛到 done",
+      );
+
       assert.deepEqual(
         occurrenceKeys(env, created.id),
         [`${D}T18:00#0`, `${D}T18:00#0:resend`, "2026-10-21T18:00#0", "2026-10-21T18:00#0:resend"],
@@ -279,6 +303,31 @@ describe("P2-6 until/count 耗尽后的终态收口", () => {
         "物化空结果只是「下一条还在前瞻之外」，不是「规则耗尽」——不得据此置 done",
       );
       assert.deepEqual(occurrenceKeys(env, created.id), [key]);
+    } finally {
+      cleanupTestEnv(env);
+    }
+  });
+
+  it("H8：todo 最后一次 occurrence 已 notified 但未 complete 时仍保持 active，complete 后才置 done", async (t) => {
+    freeze(t, `${D}T17:00:00+08:00`);
+    const env = makeTestEnv();
+    try {
+      const created = add(env, {
+        title: "待确认的最后一次",
+        time: "20:00",
+        recurrence: { freq: "daily", interval: 1, count: 1 },
+      });
+      advance(t, `${D}T20:00:30+08:00`);
+      await tickSchedules(T(`${D}T20:00:30+08:00`), envServices(env), env.db);
+      assert.equal(
+        statusOf(env, created.id),
+        "active",
+        "notified 但尚未 complete 的 todo 不应被 finalizeExhaustedSchedule 提前置 done",
+      );
+
+      completeSchedule(env.db, "default", created.id, `${D}T20:00#0`);
+      materializeSchedule(env.db, getSchedule(env.db, "default", created.id) as ScheduleRow);
+      assert.equal(statusOf(env, created.id), "done");
     } finally {
       cleanupTestEnv(env);
     }

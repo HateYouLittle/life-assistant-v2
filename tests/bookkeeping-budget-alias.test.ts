@@ -251,4 +251,29 @@ describe("ledger budget：用标准名重设/清除也清旧别名行（J3）", 
       cleanupTestEnv(env);
     }
   });
+
+  it("amount=0.001 校验失败时不得先删掉旧别名预算", () => {
+    const env = makeTestEnv();
+    const tool = makeTools(env);
+    try {
+      const ledgerId = createLedger(tool, "金额过小");
+      tool.expense({ action: "category_alias", category: "餐饮", alias: "吃饭" });
+      insertLegacyBudget(env, ledgerId, "吃饭", 1000);
+
+      const bad = tool.ledger({
+        action: "budget",
+        ledger_id: ledgerId,
+        category: "吃饭",
+        amount: 0.001,
+      });
+      assert.equal(bad.isError, true);
+      assert.deepEqual(
+        getBudgets(env.db, ledgerId).map((row) => [row.category, row.amount_cents]),
+        [["吃饭", 1000]],
+        "校验失败前不得删除存量别名预算",
+      );
+    } finally {
+      cleanupTestEnv(env);
+    }
+  });
 });

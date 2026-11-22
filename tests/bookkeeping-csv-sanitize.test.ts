@@ -84,6 +84,8 @@ describe("sanitizeCsvCell：公式前缀中和", () => {
     assert.equal(sanitizeCsvCell("@x"), "'@x");
     assert.equal(sanitizeCsvCell("\t=1"), "'\t=1");
     assert.equal(sanitizeCsvCell("\r=1"), "'\r=1");
+    assert.equal(sanitizeCsvCell("\tfoo"), "'\tfoo");
+    assert.equal(sanitizeCsvCell("\rfoo"), "'\rfoo");
   });
 
   it("前导空格/制表符绕过也要挡（先 trimStart 再判断）", () => {

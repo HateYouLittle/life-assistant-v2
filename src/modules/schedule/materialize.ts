@@ -99,6 +99,13 @@ export function recheckCrossYearOccurrences(db: DatabaseSync, updatedYears: numb
         .all(row.id) as { occurrence_key: string; event_at: string }[];
       let cancelled = 0;
       let missing = false;
+      let earliestWindowFrom: string | null = null;
+      const trackWindow = (winFrom: string): void => {
+        const clamped = winFrom < today ? today : winFrom;
+        if (earliestWindowFrom === null || clamped < earliestWindowFrom) {
+          earliestWindowFrom = clamped;
+        }
+      };
       for (const win of windows) {
         const from = DateTime.fromISO(win.from, { zone: TZ });
         const toExclusive = DateTime.fromISO(win.to, { zone: TZ }).plus({ days: 1 });
@@ -114,6 +121,7 @@ export function recheckCrossYearOccurrences(db: DatabaseSync, updatedYears: numb
               "UPDATE occurrences SET status = 'cancelled' WHERE schedule_id = ? AND occurrence_key = ? AND status = 'pending'",
             ).run(row.id, occ.occurrence_key);
             cancelled += 1;
+            trackWindow(win.from);
           }
         }
         // 现在应当匹配、却没有任何 occurrence 的日期：旧兜底误判把它跳过了，
@@ -126,11 +134,14 @@ export function recheckCrossYearOccurrences(db: DatabaseSync, updatedYears: numb
           const existingRow = db
             .prepare("SELECT 1 FROM occurrences WHERE schedule_id = ? AND occurrence_key = ?")
             .get(row.id, `${dateISO}T${row.time}#0`);
-          if (existingRow === undefined) missing = true;
+          if (existingRow === undefined) {
+            missing = true;
+            trackWindow(win.from);
+          }
         }
       }
       if (cancelled === 0 && !missing) continue;
-      materializeSchedule(db, row, { rewind: true, rewindFrom: today });
+      materializeSchedule(db, row, { rewind: true, rewindFrom: earliestWindowFrom ?? today });
       updateNextRunAt(db, row.id);
       touched += 1;
       logger.info(
@@ -437,9 +448,11 @@ function finalizeExhaustedSchedule(db: DatabaseSync, row: ScheduleRow, existing:
     return; // 规则损坏：无法判定是否耗尽，保持原状（逐行隔离由调用方负责）
   }
   if (rec === null) return;
-  const pending = db
-    .prepare("SELECT COUNT(*) AS n FROM occurrences WHERE schedule_id = ? AND status = 'pending'")
-    .get(row.id) as { n: number };
+  const openSql =
+    row.kind === "todo"
+      ? "SELECT COUNT(*) AS n FROM occurrences WHERE schedule_id = ? AND status IN ('pending', 'notified')"
+      : "SELECT COUNT(*) AS n FROM occurrences WHERE schedule_id = ? AND status = 'pending'";
+  const pending = db.prepare(openSql).get(row.id) as { n: number };
   if (pending.n > 0) return;
   const countReached = rec.count !== undefined && existing >= rec.count;
   const untilReached = recurrenceExhausted(sourceOf(row), now());

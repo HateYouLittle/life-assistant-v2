@@ -50,6 +50,28 @@ export function registerReminderDecorator(fn: ReminderDecorator): void {
   if (!reminderDecorators.includes(fn)) reminderDecorators.push(fn);
 }
 
+/**
+ * 过期作废豁免：其它模块（如周期账 bills）声明某些循环待办跨午夜不作废。
+ * 依赖方向仍为 bills → schedule，由对方在模块加载时注册。
+ */
+export type ExpiryExemption = (db: DatabaseSync, scheduleId: string) => boolean;
+
+const expiryExemptions: ExpiryExemption[] = [];
+export function registerExpiryExemption(fn: ExpiryExemption): void {
+  if (!expiryExemptions.includes(fn)) expiryExemptions.push(fn);
+}
+
+function isExpiryExempt(db: DatabaseSync, scheduleId: string): boolean {
+  for (const fn of expiryExemptions) {
+    try {
+      if (fn(db, scheduleId)) return true;
+    } catch (e) {
+      logger.warn(`日程过期豁免判定失败（${scheduleId}），按不豁免处理: ${errorMessage(e)}`);
+    }
+  }
+  return false;
+}
+
 function decorationFor(db: DatabaseSync, schedule: ScheduleRow): ReminderDecoration | null {
   for (const fn of reminderDecorators) {
     try {
@@ -71,7 +93,8 @@ function decorationFor(db: DatabaseSync, schedule: ScheduleRow): ReminderDecorat
  *
  * 不碰：一次性待办（没有下一次，由 expireStaleOnceTodos 单独收尾）、截止型（设了 escalation，
  * 本来就要持续加压）、生日/纪念日（没有完成语义，提醒行到点即 notified，不进议程以外的逻辑）、
- * 以及被 snooze 到今天或以后的行（due_at 仍未过今天零点）。
+ * 被 snooze 到今天或以后的行（due_at 仍未过今天零点）、以及注册了过期豁免的日程（如周期账）。
+ * 若同一事件仍有跨午夜待发的 `:resend`（pending 且 due_at >= 今天零点），父行也不作废。
  * 返回作废的行数。
  */
 export function expireStaleRecurringTodos(db: DatabaseSync, at: DateTime = now()): number {
@@ -85,18 +108,43 @@ export function expireStaleRecurringTodos(db: DatabaseSync, at: DateTime = now()
     .all(startOfToday, startOfToday) as { id: string }[];
   let expired = 0;
   for (const { id } of targets) {
+    if (isExpiryExempt(db, id)) continue;
     const schedule = db.prepare("SELECT escalation_json FROM schedules WHERE id = ?").get(id) as
       | { escalation_json: string | null }
       | undefined;
     if (schedule === undefined || parseEscalation(schedule.escalation_json) !== null) continue;
-    const result = db
+    const staleRows = db
       .prepare(
-        `UPDATE occurrences SET status = 'cancelled'
+        `SELECT occurrence_key FROM occurrences
          WHERE schedule_id = ? AND status IN ('pending','notified') AND event_at < ? AND due_at < ?`,
       )
-      .run(id, startOfToday, startOfToday);
-    expired += Number(result.changes);
-    updateNextRunAt(db, id);
+      .all(id, startOfToday, startOfToday) as { occurrence_key: string }[];
+    if (staleRows.length === 0) continue;
+    const activeResends = db
+      .prepare(
+        `SELECT occurrence_key FROM occurrences
+         WHERE schedule_id = ? AND status = 'pending' AND due_at >= ?
+           AND substr(occurrence_key, -length(?)) = ?`,
+      )
+      .all(id, startOfToday, RESEND_SUFFIX, RESEND_SUFFIX) as { occurrence_key: string }[];
+    const protectedPrefixes = new Set(
+      activeResends
+        .map((r) => eventPrefixOf(r.occurrence_key))
+        .filter((p): p is string => p !== null),
+    );
+    const updateOcc = db.prepare(
+      "UPDATE occurrences SET status = 'cancelled' WHERE schedule_id = ? AND occurrence_key = ?",
+    );
+    let changed = 0;
+    for (const row of staleRows) {
+      const prefix = eventPrefixOf(row.occurrence_key);
+      if (prefix !== null && protectedPrefixes.has(prefix)) continue;
+      changed += Number(updateOcc.run(id, row.occurrence_key).changes);
+    }
+    if (changed > 0) {
+      expired += changed;
+      updateNextRunAt(db, id);
+    }
   }
   return expired;
 }
@@ -389,9 +437,11 @@ function hasDerivedRow(
 ): boolean {
   const head = `${eventPrefix}#`;
   const rows = db
-    .prepare("SELECT occurrence_key FROM occurrences WHERE schedule_id = ?")
-    .all(scheduleId) as { occurrence_key: string }[];
-  return rows.some((r) => r.occurrence_key.startsWith(head) && r.occurrence_key.includes(suffix));
+    .prepare(
+      "SELECT occurrence_key FROM occurrences WHERE schedule_id = ? AND substr(occurrence_key, 1, ?) = ?",
+    )
+    .all(scheduleId, head.length, head) as { occurrence_key: string }[];
+  return rows.some((r) => r.occurrence_key.includes(suffix));
 }
 
 /** 到点触发提醒；返回发布的条数 */

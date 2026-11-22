@@ -28,14 +28,19 @@ function briefAlertText(alert: WeatherAlert): string {
 }
 
 /** 今天/明天是否要补班或放假（数据 unknown 时不猜，返回 null） */
-function holidayLine(db: DatabaseSync, date: string, label: "今天" | "明天"): string | null {
+function holidayLine(
+  db: DatabaseSync,
+  date: string,
+  label: "今天" | "明天",
+  periods?: ReturnType<typeof holidayPeriods>,
+): string | null {
   const type = dayType(db, date);
   if (type === "workday") {
     const name = holidayDayName(db, date);
     return name === null ? null : `🗓 ${label}要补班（${name}调休）`;
   }
   if (type === "holiday") {
-    const period = holidayPeriods(db).find((candidate) => candidate.start === date);
+    const period = (periods ?? holidayPeriods(db)).find((candidate) => candidate.start === date);
     if (period !== undefined) {
       return `🎉 ${label}开始放假：${period.name}，共 ${period.days} 天`;
     }
@@ -233,14 +238,27 @@ export async function runDailyBrief(at?: DateTime): Promise<void> {
     // 业务日锚定参考时刻：简报里的「今日日程/下个假期/假期提示」与 dedupeKey 都用它。
     // 预警缓存与巡检间隔对齐（P1-9）：早报与巡检共用同一缓存键，若这里按固定 10 分钟
     // 写缓存，会让随后那一轮巡检重新出网；用同一个 TTL 口径让两次自动查询共享结果。
-    prepare: (rt) => ({
-      calendarToday: (at ?? now()).toISODate() ?? todayIso(),
-      alertTtlMs: alertCacheTtlMs(rt.config),
-    }),
+    prepare: (rt) => {
+      const calendarToday = (at ?? now()).setZone(TZ).toISODate() ?? todayIso();
+      const tomorrow = addDays(calendarToday, 1);
+      const periods =
+        dayType(rt.db, calendarToday) === "unknown" || tomorrow === null
+          ? undefined
+          : holidayPeriods(rt.db);
+      return {
+        calendarToday,
+        tomorrow,
+        periods,
+        alertTtlMs: alertCacheTtlMs(rt.config),
+      };
+    },
     // 覆盖所有已知 Profile，而不只是配置了推送路由的：publishProfile 明确「即使无路由
     // 也保留，供 notify.pull 兜底」，只发给有路由的 Profile 会让纯 pull 型 Profile
     // 永远收不到简报。
-    run: async ({ rt, host, key, profileId, cityCache }, { calendarToday, alertTtlMs }) => {
+    run: async (
+      { rt, host, key, profileId, cityCache },
+      { calendarToday, tomorrow, periods, alertTtlMs },
+    ) => {
       // 与工具查询同一解析口径：窗口内出行计划 > 已保存位置 > DEFAULT_CITY。
       // saved location 直接复用（含显式选定时的 lat/lon/cityId）：按城市名重新 Geo 查询
       // 会重新取「第一个同名结果」，可能偏离用户选定的位置，也会多消耗 GeoAPI 配额。
@@ -264,7 +282,7 @@ export async function runDailyBrief(at?: DateTime): Promise<void> {
         logger.warn(`每日简报跳过 ${profileId}(${loc.city})：天气与预报均失败`);
         return;
       }
-      const today = fc?.[0];
+      const today = fc?.find((d) => d.date === calendarToday) ?? fc?.[0];
       const tips: string[] = [];
       if (alertList !== null && alertList.length > 0) {
         tips.push(`有${alertList.map(briefAlertText).join("、")}`);
@@ -287,11 +305,11 @@ export async function runDailyBrief(at?: DateTime): Promise<void> {
       if (agenda !== null) notes.push(agenda);
       notes.push(...specialDayLineFor(rt.db, profileId, calendarToday));
       // 今天补班由 holiday.workday 独立通知承载（单一来源，避免重复）；这里只说「明天」与倒计时
-      const tomorrow = addDays(calendarToday, 1);
       const holiday =
         dayType(rt.db, calendarToday) === "unknown" || tomorrow === null
           ? null
-          : (holidayLine(rt.db, tomorrow, "明天") ?? holidayCountdownLine(rt.db, calendarToday));
+          : (holidayLine(rt.db, tomorrow, "明天", periods) ??
+            holidayCountdownLine(rt.db, calendarToday));
       if (holiday !== null) notes.push(holiday);
 
       await publishProfile(rt.db, rt.config, profileId, {
@@ -392,6 +410,7 @@ function notifiedAlertRanks(db: DatabaseSync, profileId: string): Map<string, nu
     const parsed = parseAlertDedupeKey(dedupe_key);
     if (parsed === null || parsed.level === "") continue;
     const rank = levelRank(parsed.level);
+    if (rank === UNKNOWN_LEVEL_RANK) continue;
     ranks.set(parsed.contentKey, Math.max(ranks.get(parsed.contentKey) ?? 0, rank));
   }
   return ranks;
@@ -454,8 +473,8 @@ export async function runAlertWatch(): Promise<void> {
             // 预警失效时刻即投递截止：静默时段结束后不再补投已失效的预警
             expiresAt: alert.endsAt,
           });
-          // 空级别不纳入历史（未知按最高优先级处理，纳入会误压后续真实级别）
-          if (alert.level.trim() !== "") {
+          // 未知/空级别不纳入历史（未知按最高优先级处理，纳入会误压后续真实级别）
+          if (currentRank !== UNKNOWN_LEVEL_RANK) {
             notified.set(contentKey, Math.max(previousRank ?? 0, currentRank));
           }
         } catch (e) {
@@ -481,6 +500,7 @@ async function eveningBriefBlocks(
   today: string,
   tomorrow: string,
   cityCache: Map<string, LocationInfo>,
+  periods?: ReturnType<typeof holidayPeriods>,
 ): Promise<NotifyBlock> {
   const notes: string[] = [];
   try {
@@ -520,7 +540,7 @@ async function eveningBriefBlocks(
   }
   const agenda = agendaLineFor(db, profileId, tomorrow, "📌 明天：");
   if (agenda !== null) notes.push(agenda);
-  const holiday = holidayLine(db, tomorrow, "明天");
+  const holiday = holidayLine(db, tomorrow, "明天", periods);
   if (holiday !== null) notes.push(holiday);
   const spent = todaySpendingLine(db, profileId, today);
   if (spent !== null) notes.push(spent);
@@ -563,16 +583,24 @@ export async function runEveningBrief(at?: DateTime): Promise<void> {
   await forEachProfilePlace({
     skipLog: "晚报跳过：未配置 QWeather",
     failLog: (profileId, e) => logger.error(`晚报失败 ${profileId}: ${errorMessage(e)}`),
-    prepare: () => {
-      const today = (at ?? now()).toISODate() ?? todayIso();
+    prepare: (rt) => {
+      const today = (at ?? now()).setZone(TZ).toISODate() ?? todayIso();
       const tomorrow = addDays(today, 1);
       if (tomorrow === null) {
         logger.warn(`晚报跳过：无法从 ${today} 推算明天`);
         return null;
       }
-      return { today, tomorrow, expiresAt: localToInstant(tomorrow, "12:00") };
+      return {
+        today,
+        tomorrow,
+        periods: holidayPeriods(rt.db),
+        expiresAt: localToInstant(tomorrow, "12:00"),
+      };
     },
-    run: async ({ rt, host, key, profileId, cityCache }, { today, tomorrow, expiresAt }) => {
+    run: async (
+      { rt, host, key, profileId, cityCache },
+      { today, tomorrow, periods, expiresAt },
+    ) => {
       const blocks = await eveningBriefBlocks(
         rt.db,
         host,
@@ -582,7 +610,12 @@ export async function runEveningBrief(at?: DateTime): Promise<void> {
         today,
         tomorrow,
         cityCache,
+        periods,
       );
+      if ((blocks.notes?.length ?? 0) === 0) {
+        logger.warn(`晚报跳过 ${profileId}：所有内容均为空`);
+        return;
+      }
       await publishProfile(rt.db, rt.config, profileId, {
         kind: "weather.evening",
         title: "🌙 明天",

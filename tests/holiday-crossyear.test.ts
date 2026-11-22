@@ -302,4 +302,33 @@ describe("P2-5 复核：数据就绪后修正已物化的 pending 行", () => {
       cleanupTestEnv(env);
     }
   });
+
+  it("H6：11 月底触发跨年复核时从 12-25 起回退重物化（不耗尽 10 次预算）", (t) => {
+    freeze(t, "2026-11-25");
+    const env = makeTestEnv();
+    try {
+      setYearStatus(env, 2026, "ready");
+      setYearStatus(env, 2027, "ready");
+      const created = addFilteredDaily(env, "workday", "2026-11-25");
+      assert.ok(
+        !occurrenceKeys(env, created.id).some((key) => key.startsWith("2026-12-26")),
+        "构造前提：12-26（周六）被跳过",
+      );
+
+      importYear(
+        env.db,
+        { year: 2027, days: [{ name: "元旦", date: "2026-12-26", isOffDay: false }] },
+        "test",
+      );
+      const touched = recheckCrossYearOccurrences(env.db, [2027]);
+      assert.equal(touched, 1);
+      assert.equal(
+        occurrenceStatus(env, created.id, "2026-12-26T18:00#0"),
+        "pending",
+        "从 12-25 起回退，10 次预算内必能补回 12-26 补班日",
+      );
+    } finally {
+      cleanupTestEnv(env);
+    }
+  });
 });

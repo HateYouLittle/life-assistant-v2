@@ -716,20 +716,22 @@ export function listExpenses(
   // 但 NaN 不是合法绑定值），非法输入一律回退 0，分页翻页不能因此报错。
   const rawOffset = opts.offset ?? 0;
   const offset = Number.isFinite(rawOffset) ? Math.max(0, Math.trunc(rawOffset)) : 0;
-  const totalRow = db
-    .prepare(`SELECT COUNT(*) AS n FROM expenses WHERE ${where}`)
-    .get(...params) as { n: number };
-  const rows = db
-    .prepare(
-      // `id` 兜底：spent_on + created_at（毫秒）都可能并列（导入/快速连续记账），
-      // 排序键不唯一时 OFFSET 分页不能保证「页间不重复不跳行」。与 /api/expenses 同口径。
-      `SELECT * FROM expenses WHERE ${where}
-       ORDER BY spent_on DESC, created_at DESC, id DESC LIMIT ? OFFSET ?`,
-    )
-    .all(...params, limit, offset) as unknown as ExpenseRow[];
-  // 还有更多必须按「本次窗口末尾」判断：offset>0 时 total > rows.length 恒成立，
-  // 只看这两个数会把最后一页也标成还有更多，调用方会一直空翻。
-  return { rows, total: totalRow.n, hasMore: offset + rows.length < totalRow.n };
+  return withReadTransaction(db, () => {
+    const totalRow = db
+      .prepare(`SELECT COUNT(*) AS n FROM expenses WHERE ${where}`)
+      .get(...params) as { n: number };
+    const rows = db
+      .prepare(
+        // `id` 兜底：spent_on + created_at（毫秒）都可能并列（导入/快速连续记账），
+        // 排序键不唯一时 OFFSET 分页不能保证「页间不重复不跳行」。与 /api/expenses 同口径。
+        `SELECT * FROM expenses WHERE ${where}
+         ORDER BY spent_on DESC, created_at DESC, id DESC LIMIT ? OFFSET ?`,
+      )
+      .all(...params, limit, offset) as unknown as ExpenseRow[];
+    // 还有更多必须按「本次窗口末尾」判断：offset>0 时 total > rows.length 恒成立，
+    // 只看这两个数会把最后一页也标成还有更多，调用方会一直空翻。
+    return { rows, total: totalRow.n, hasMore: offset + rows.length < totalRow.n };
+  });
 }
 
 /**
@@ -833,8 +835,8 @@ export function summarizeExpenses(
  * 状态页本月支出与预算对照都按同一区间算 —— 若这里再加一道「≤今天」上界，
  * 同一个「本月」数字会随日历推移忽增忽减（月初看不全、月中突然跳变），对不上账。
  *
- * 工具侧 `expense summary` 不传 month/from/to 时的默认区间是「月初 → 今天」，
- * 那是「本月至今」的查询默认，与本函数（状态页/预算）有意不同，见 modules/bookkeeping/index.ts。
+ * 工具侧 `expense summary` 不传 month/from/to 时的默认区间也是「本自然月全月」，
+ * 与本函数（状态页/预算）口径一致，见 modules/bookkeeping/index.ts。
  */
 export function monthRange(ym: string): { from: string; to: string } {
   if (!/^\d{4}-\d{2}$/.test(ym)) throw new Error(`月份格式需为 YYYY-MM: ${ym}`);
@@ -874,7 +876,9 @@ const CSV_FORMULA_PREFIX_RE = /^[=+\-@\t\r]/;
  * （` =1` 在 Excel 里仍会按公式解析）。金额/日期等数字列不以这些字符开头，行为不变。
  */
 export function sanitizeCsvCell(value: string): string {
-  return CSV_FORMULA_PREFIX_RE.test(value.trimStart()) ? `'${value}` : value;
+  return CSV_FORMULA_PREFIX_RE.test(value) || CSV_FORMULA_PREFIX_RE.test(value.trimStart())
+    ? `'${value}`
+    : value;
 }
 
 export interface ExpenseCsvOptions {
@@ -1052,28 +1056,30 @@ export function clearBudget(db: DatabaseSync, ledgerId: string, category: string
 /** 该账本在 ym 当月的预算对照；复用 summarizeExpenses，不另写聚合 SQL */
 export function budgetStatus(db: DatabaseSync, ledgerId: string, ym: string): BudgetStatus {
   const { from, to } = monthRange(ym);
-  const summary = summarizeExpenses(db, ledgerId, { from, to });
-  const spentByCategory = new Map(summary.categories.map((c) => [c.category, c.cents]));
-  let total: BudgetStatus["total"] = null;
-  const categories: BudgetStatus["categories"] = [];
-  for (const budget of getBudgets(db, ledgerId)) {
-    if (budget.category === "") {
-      total = {
-        budget_cents: budget.amount_cents,
-        spent_cents: summary.total_cents,
-        ratio: summary.total_cents / budget.amount_cents,
-      };
-    } else {
-      const spent = spentByCategory.get(budget.category) ?? 0;
-      categories.push({
-        category: budget.category,
-        budget_cents: budget.amount_cents,
-        spent_cents: spent,
-        ratio: spent / budget.amount_cents,
-      });
+  return withReadTransaction(db, () => {
+    const summary = summarizeExpenses(db, ledgerId, { from, to });
+    const spentByCategory = new Map(summary.categories.map((c) => [c.category, c.cents]));
+    let total: BudgetStatus["total"] = null;
+    const categories: BudgetStatus["categories"] = [];
+    for (const budget of getBudgets(db, ledgerId)) {
+      if (budget.category === "") {
+        total = {
+          budget_cents: budget.amount_cents,
+          spent_cents: summary.total_cents,
+          ratio: summary.total_cents / budget.amount_cents,
+        };
+      } else {
+        const spent = spentByCategory.get(budget.category) ?? 0;
+        categories.push({
+          category: budget.category,
+          budget_cents: budget.amount_cents,
+          spent_cents: spent,
+          ratio: spent / budget.amount_cents,
+        });
+      }
     }
-  }
-  return { total, categories };
+    return { total, categories };
+  });
 }
 
 /** 看板「支出明细」的逐笔行（含账本名）。 */

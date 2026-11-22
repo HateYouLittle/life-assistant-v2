@@ -5,8 +5,8 @@ import { registerModule, runtime } from "../../core/registry.js";
 
 /**
  * 每日自动备份（job daily_backup，cron 取 BACKUP_CRON，默认每天 03:00）。
- * 备份是旁路能力：任何失败都只记日志，绝不让 daemon 崩溃或退出。
- * 数据库文件不存在（DATA_DIR 指错/尚未建库）属于配置问题而非备份故障，降级为 warn 跳过。
+ * 备份是旁路能力：数据库文件不存在（DATA_DIR 指错/尚未建库）属于配置问题，降级为 warn 跳过；
+ * 真正备份失败时记 error 并 rethrow，让 job_runs 记录 failed 以便状态页/doctor 告警。
  */
 function runDailyBackup(): void {
   try {
@@ -18,6 +18,7 @@ function runDailyBackup(): void {
       return;
     }
     logger.error(`每日备份失败：${e instanceof Error ? e.message : String(e)}`);
+    throw e;
   }
 }
 
@@ -32,8 +33,7 @@ function runDailyBackup(): void {
  * 为什么是 03:15：03:00 的每日备份刚结束、凌晨低峰，避开了 02:00 节假日抓取与
  * 03:00 的 VACUUM INTO 对写锁的争抢。
  *
- * 为什么只 warn：维护动作失败（库被其他连接占用、磁盘只读）不该让 daemon 崩掉，
- * 更不该影响当天的提醒投递 —— 下次 checkpoint 会自动重试。
+ * 真正异常时记日志并 rethrow，让 job_runs 记录 failed 以便运维发现。
  */
 function runWalCheckpoint(): void {
   const db = runtime().db;
@@ -52,23 +52,23 @@ function runWalCheckpoint(): void {
     }
     db.exec("PRAGMA optimize");
   } catch (e) {
-    logger.warn(`WAL checkpoint 失败：${e instanceof Error ? e.message : String(e)}`);
+    logger.error(`WAL checkpoint 失败：${e instanceof Error ? e.message : String(e)}`);
+    throw e;
   }
 }
 
 /**
- * 日志轮转（job log_rotate，固定 04:50）。
+ * 日志轮转（job log_rotate，固定 04:55）。
  *
  * launchd 把 daemon 的 stdout/stderr 重定向到 ${LOG_DIR}/{daemon.log,daemon.err.log}，
  * 这两个文件不会自己收敛；这里按 LOG_MAX_MB 用 copytruncate 轮转、按 LOG_KEEP 保留份数
  * （实现与「为什么先 copy 再 truncate」见 core/logrotate.ts）。
  *
- * 为什么与每天的保留策略同分钟（04:50）：都是低峰期的「磁盘收敛」动作，放在同一波维护里
- * 便于对照状态页的 job 卡片；固定时刻而不是配置项 —— 用户没有调轮转时机的需求。
+ * 为什么放在 04:55（紧跟 04:50 保留策略之后）：都是低峰期的「磁盘收敛」动作，错开一分钟
+ * 避免与保留策略同时抢写库，也便于对照状态页的 job 卡片；固定时刻而不是配置项。
  *
- * 为什么异常要 **rethrow**（与每日备份的「失败只记日志」不同）：备份/checkpoint 失败
- * 有各自的兜底（下一轮重试、外部 timer），而日志无限增长是**静默**劣化，必须让
- * job_runs 记 failed、状态页与 doctor 能看见连续失败；否则只能在磁盘写满时才发现。
+ * 异常与部分文件轮转失败均 **rethrow**，让 job_runs 记 failed、状态页与 doctor 能看见连续失败；
+ * 否则日志无限增长只能在磁盘写满时才发现。
  */
 function runLogRotate(): void {
   const { logDir, logMaxBytes, logKeep } = runtime().config;
@@ -81,6 +81,11 @@ function runLogRotate(): void {
           ? ""
           : `（${result.skipped.map((s) => `${s.file}：${s.reason}`).join("；")}）`),
     );
+    if (result.errors.length > 0) {
+      throw new Error(
+        `部分日志轮转失败：${result.errors.map((s) => `${s.file}（${s.reason}）`).join("；")}`,
+      );
+    }
   } catch (e) {
     // 记一条 error 再抛：job 包装层（daemon 的 runExclusive）会把 failed 写进 job_runs
     logger.error(`日志轮转失败：${e instanceof Error ? e.message : String(e)}`);

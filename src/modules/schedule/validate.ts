@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { DateTime } from "luxon";
-import { todayIso, TZ } from "../../time.js";
+import { isDate, todayIso, TZ } from "../../time.js";
 import {
   collapseLunarInterval,
   type OccurrenceSource,
@@ -289,12 +289,17 @@ export function validateScheduleInput(input: ScheduleInput): void {
       );
     }
   }
-  if (
-    input.recurrence?.until !== undefined &&
-    input.calendar === "solar" &&
-    input.startDate != null
-  ) {
-    if (input.recurrence.until < input.startDate) throw new Error("until 不能早于开始日期");
+  if (input.recurrence?.until !== undefined) {
+    if (!isDate(input.recurrence.until)) {
+      throw new Error(`until 日期不合法: ${input.recurrence.until}`);
+    }
+    if (
+      input.calendar === "solar" &&
+      input.startDate != null &&
+      input.recurrence.until < input.startDate
+    ) {
+      throw new Error("until 不能早于开始日期");
+    }
   }
   if (input.escalation !== null && input.escalation !== undefined) {
     if (input.kind !== "todo") throw new Error('escalation（截止型日程）只支持 kind="todo"');
@@ -360,6 +365,7 @@ export function validateRemindOffsets(offsets: number[]): void {
   if (offsets.length < 1 || offsets.length > MAX_REMIND_OFFSETS) {
     throw new Error(`remind_offsets 需要 1-${MAX_REMIND_OFFSETS} 项`);
   }
+  const seen = new Set<number>();
   for (const minutes of offsets) {
     if (
       !Number.isInteger(minutes) ||
@@ -370,6 +376,10 @@ export function validateRemindOffsets(offsets: number[]): void {
         `remind_offsets 不合法: ${String(minutes)}（需为 -${MAX_REMIND_OFFSET_MINUTES} 到 ${MAX_REMIND_OFFSET_MINUTES} 的整数分钟）`,
       );
     }
+    if (seen.has(minutes)) {
+      throw new Error(`remind_offsets 不允许重复偏移: ${String(minutes)}`);
+    }
+    seen.add(minutes);
   }
 }
 

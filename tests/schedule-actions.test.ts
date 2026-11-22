@@ -804,3 +804,105 @@ describe("schedule upcoming：同一事件只出现一条（B7）", () => {
     }
   });
 });
+
+describe("schedule H5/H7/H9/3.2.12 回归", () => {
+  it("H5：solar→lunar 不传 recurrence 且原为非 yearly 时明确报错，不被伪造放行", (t) => {
+    freeze(t, `${D}T10:00:00+08:00`);
+    const env = makeTestEnv();
+    try {
+      const id = addDaily(env);
+      const res = tool(env, {
+        action: "update",
+        id,
+        calendar: "lunar",
+        lunar_month: 5,
+        lunar_day: 5,
+      }) as { isError?: boolean; content: { text: string }[] };
+      assert.equal(res.isError, true);
+      assert.match(text(res), /农历日程只支持按年循环/);
+      assert.equal(getSchedule(env.db, "default", id)?.calendar, "solar");
+    } finally {
+      cleanupTestEnv(env);
+    }
+  });
+
+  it("H7：snooze 取消同一事件下仍在 pending 的 :resend / #esc:* 派生行", async (t) => {
+    freeze(t, `${D}T08:00:00+08:00`);
+    const env = makeTestEnv();
+    try {
+      const added = payload<{ 已创建: { id: string } }>(
+        tool(env, {
+          action: "add",
+          title: "强提醒待办",
+          date: D,
+          time: "09:00",
+          resend_minutes: 30,
+        }),
+      );
+      const id = added.已创建.id;
+      await fireDue(env.db, envServices(env), T(`${D}T09:00:10+08:00`));
+      assert.equal(occurrenceStatus(env, id, `${D}T09:00#0:resend`), "pending");
+
+      const snoozed = tool(env, {
+        action: "snooze",
+        id,
+        occurrence_key: `${D}T09:00#0`,
+        minutes: 120,
+      }) as { isError?: boolean };
+      assert.notEqual(snoozed.isError, true);
+      assert.equal(
+        occurrenceStatus(env, id, `${D}T09:00#0:resend`),
+        "cancelled",
+        "snooze 后旧 :resend 行应作废，不能在原 09:30 提前打扰",
+      );
+    } finally {
+      cleanupTestEnv(env);
+    }
+  });
+
+  it("H9：complete 同时传 occurrence_key 与 all=true 时明确报错", (t) => {
+    freeze(t, `${D}T10:00:00+08:00`);
+    const env = makeTestEnv();
+    try {
+      const id = addDaily(env);
+      const res = tool(env, {
+        action: "complete",
+        id,
+        occurrence_key: `${D}T18:00#0`,
+        all: true,
+      }) as { isError?: boolean; content: { text: string }[] };
+      assert.equal(res.isError, true);
+      assert.match(text(res), /occurrence_key 与 all=true 不能同时传入/);
+    } finally {
+      cleanupTestEnv(env);
+    }
+  });
+
+  it("3.2.12：拒绝不存在的 until 日期（如 2026-02-30）以及重复的 remind_offsets", (t) => {
+    freeze(t, `${D}T10:00:00+08:00`);
+    const env = makeTestEnv();
+    try {
+      const badUntil = tool(env, {
+        action: "add",
+        title: "坏 until",
+        date: D,
+        time: "09:00",
+        recurrence: { freq: "daily", interval: 1, until: "2026-02-30" },
+      }) as { isError?: boolean; content: { text: string }[] };
+      assert.equal(badUntil.isError, true);
+      assert.match(text(badUntil), /until 日期不合法/);
+
+      const dupOffsets = tool(env, {
+        action: "add",
+        title: "重复偏移",
+        date: D,
+        time: "09:00",
+        remind_offsets: [0, 0],
+      }) as { isError?: boolean; content: { text: string }[] };
+      assert.equal(dupOffsets.isError, true);
+      assert.match(text(dupOffsets), /重复偏移/);
+    } finally {
+      cleanupTestEnv(env);
+    }
+  });
+});

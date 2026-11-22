@@ -350,6 +350,117 @@ describe("bill 周期账", () => {
       cleanupTestEnv(env);
     }
   });
+
+  it("跨午夜迟交（H1）：tick 不会作废周期账提醒，第二天裸调 pay 仍能命中上期、不误交下期，且当天再调 pay 幂等不扣下月", async (t) => {
+    freeze(t, "2026-11-04T10:00:00+08:00");
+    const env = makeTestEnv();
+    try {
+      const ledger = createLedger(env.db, "家庭");
+      const billId = addPhoneBill(env, ledger.id, "2026-11-10");
+      const sid = scheduleIdOf(env, billId);
+
+      // 到期当天 09:00 触发提醒
+      setNow(t, "2026-11-10T09:01:00+08:00");
+      await tick("2026-11-10T09:01:00+08:00");
+      // 跨过午夜到 11-11 08:00 才来交：tickSchedules 不得把周期账的 11-10 提醒作废
+      setNow(t, "2026-11-11T08:00:00+08:00");
+      await tick("2026-11-11T08:00:00+08:00");
+      const novOcc = env.db
+        .prepare("SELECT status FROM occurrences WHERE schedule_id = ? AND occurrence_key = ?")
+        .get(sid, "2026-11-10T09:00#0") as { status: string } | undefined;
+      assert.equal(novOcc?.status, "notified", "跨午夜后周期账提醒仍应保留，不得作废");
+
+      // 用户第二天说「交了」（不传 date）：应命中 11-10 那期，而不是 12-10
+      const first = call(env, { action: "pay", id: billId });
+      assert.equal(first.结果, "已入账");
+      assert.equal((first.入账 as { 期次: string }).期次, "2026-11-10");
+      assert.equal(first.已完成提醒, true);
+      assert.equal(first.下次到期, "2026-12-10");
+
+      // 当天再次裸调 pay（不传 date）：应判为刚交过 11-10 那期的重复确认，绝不能默默扣下个月 12-10
+      const dup = call(env, { action: "pay", id: billId });
+      assert.equal(dup.结果, "已处理");
+      assert.equal((dup.入账 as { 期次: string }).期次, "2026-11-10");
+      assert.equal((dup.入账 as { 已存在?: boolean }).已存在, true);
+      assert.equal(expenses(env).length, 1, "当天重复裸调 pay 只能入一笔");
+    } finally {
+      cleanupTestEnv(env);
+    }
+  });
+
+  it("模板改账本后对同一期再次 pay：幂等命中返回原账本名，不自相矛盾", (t) => {
+    freeze(t, "2026-11-04T10:00:00+08:00");
+    const env = makeTestEnv();
+    try {
+      const ledgerA = createLedger(env.db, "账本A");
+      const ledgerB = createLedger(env.db, "账本B");
+      const billId = addPhoneBill(env, ledgerA.id, "2026-11-10");
+
+      const first = call(env, { action: "pay", id: billId, date: "2026-11-10" });
+      assert.equal((first.入账 as { 账本: string }).账本, "账本A");
+
+      call(env, { action: "update", id: billId, ledger_id: ledgerB.id });
+      const second = call(env, { action: "pay", id: billId, date: "2026-11-10" });
+      assert.equal(second.结果, "已处理");
+      assert.equal(
+        (second.入账 as { 账本: string }).账本,
+        "账本A",
+        "幂等命中必须返回原记录所属账本",
+      );
+    } finally {
+      cleanupTestEnv(env);
+    }
+  });
+
+  it("autoRemind=false 在新 Profile 上不触发外键错误；非法日期与过小金额被拒", (t) => {
+    freeze(t, "2026-11-04T10:00:00+08:00");
+    const env = makeTestEnv();
+    try {
+      const ledger = createLedger(env.db, "家庭");
+      const created = call(
+        env,
+        {
+          action: "add",
+          name: "无提醒会员",
+          amount: 15,
+          category: "订阅",
+          ledger_id: ledger.id,
+          date: "2026-11-10",
+          remind: false,
+        },
+        "brand_new_profile",
+      );
+      assert.equal((created.已创建 as { 自动提醒: boolean }).自动提醒, false);
+
+      const badDate = billTool(
+        {
+          action: "add",
+          name: "坏日期",
+          amount: 10,
+          category: "通讯",
+          ledger_id: ledger.id,
+          date: "2026-02-30",
+        },
+        ctx(env),
+      ) as Result;
+      assert.equal(badDate.isError, true);
+
+      const tinyAmount = billTool(
+        {
+          action: "add",
+          name: "过小金额",
+          amount: 0.001,
+          category: "通讯",
+          ledger_id: ledger.id,
+          date: "2026-11-10",
+        },
+        ctx(env),
+      ) as Result;
+      assert.equal(tinyAmount.isError, true);
+    } finally {
+      cleanupTestEnv(env);
+    }
+  });
 });
 
 describe("schema v5 -> v6 迁移", () => {
