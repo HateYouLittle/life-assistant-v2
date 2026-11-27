@@ -85,8 +85,9 @@ describe("bookkeeping：支出", () => {
             note: "午饭",
           }),
         ),
-      ) as { 已记账: { id: string; 金额: string; 日期: string; 记账人: string } };
+      ) as { 已记账: { id: string; 金额: string; 日期: string; 备注: string; 记账人: string } };
       assert.equal(entry.已记账.金额, "¥12.34");
+      assert.equal(entry.已记账.备注, "午饭");
       assert.equal(entry.已记账.记账人, "default");
       assert.equal(env.published.length, 0, "记账不发推送通知");
 

@@ -27,6 +27,7 @@ import {
   notificationHistoryPage,
   notificationOwnedBy,
   publishProfile,
+  resumeQuietDeliveries,
   retryDeliveries,
   routeSecret,
   setPushRoute,
@@ -154,6 +155,7 @@ function quietHoursAction(args: Record<string, unknown>, ctx: ToolContext): Tool
   const end = args.end as string | undefined;
   if (args.clear === true) {
     deleteSetting(db, profileId, "quiet_hours");
+    resumeQuietDeliveries(db, ctx.config, profileId);
     return ok("已清除静默时段设置");
   }
   if (start !== undefined || end !== undefined) {
@@ -162,6 +164,7 @@ function quietHoursAction(args: Record<string, unknown>, ctx: ToolContext): Tool
     if (!TIME_RE.test(start) || !TIME_RE.test(end)) return fail("时间格式需为 HH:MM");
     if (start === end) return fail("start 与 end 相同视为未启用");
     setSetting(db, profileId, "quiet_hours", { start, end });
+    resumeQuietDeliveries(db, ctx.config, profileId);
     return okJson({
       静默时段: { start, end },
       说明: "窗口内暂停主动推送（不影响 notify.pull）；支持跨午夜，如 22:00-07:00",

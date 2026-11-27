@@ -483,6 +483,11 @@ describe("doctor --live", () => {
       const report = await runDoctor(doctorEnv.env, { live: true });
       assert.equal(levelOf(report.checks, "备份新鲜度"), "fail");
       assert.match(detailOf(report.checks, "备份新鲜度"), /校验失败/);
+      assert.equal(
+        levelOf(report.checks, "备份"),
+        undefined,
+        "--live 已有含深校验的「备份新鲜度」，不得再输出矛盾的粗粒度「备份」ok 项",
+      );
     } finally {
       await stub.close();
       doctorEnv.cleanup();

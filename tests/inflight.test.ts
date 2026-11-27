@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { createInFlightTracker } from "../src/core/inflight.js";
+import { createInFlightTracker, waitWithTimeout } from "../src/core/inflight.js";
 
 /**
  * P2-8 回归：停机必须先拒绝新请求、再等在途 HTTP/MCP 请求收敛，最后才关库。
@@ -58,5 +58,15 @@ describe("core/inflight（P2-8）", () => {
     assert.equal(tracker.closed, true);
     tracker.close(); // 幂等
     assert.equal(tracker.closed, true);
+  });
+
+  it("waitWithTimeout：提前完成立刻返回并清理定时器，永不完成按上界收敛（P0-5）", async () => {
+    const fastStart = Date.now();
+    await waitWithTimeout(Promise.resolve(), 10_000);
+    assert.ok(Date.now() - fastStart < 500, "已完成 Promise 不应被上界拖住");
+
+    const slowStart = Date.now();
+    await waitWithTimeout(new Promise<void>(() => {}), 40);
+    assert.ok(Date.now() - slowStart >= 30, "未完成 Promise 应等到超时上界后返回");
   });
 });

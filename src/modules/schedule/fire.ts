@@ -302,33 +302,60 @@ export const EVENING_CHASE_TIME = "20:00";
 const EVENING_CHASE_MIN_GAP_MINUTES = 30;
 
 /**
+ * 派生提醒的时间锚点：默认取事件时刻 event_at（避免提前提醒偏移把重发拉早）；
+ * 若主提醒被手工 snooze 到事件时刻之后，则取实际 due_at，防止 snooze 后的主提醒
+ * 刚触发，派生的 :resend / #esc:* 因按旧 event_at 计算而立刻连发。
+ */
+function effectiveAnchor(eventAt: string, dueAt: string): string {
+  return DateTime.fromISO(dueAt) > DateTime.fromISO(eventAt) ? dueAt : eventAt;
+}
+
+function parentDueOf(db: DatabaseSync, scheduleId: string, parentKey: string): string | null {
+  const row = db
+    .prepare(
+      "SELECT due_at FROM occurrences WHERE schedule_id = ? AND occurrence_key = ? AND status IN ('pending','notified')",
+    )
+    .get(scheduleId, parentKey) as { due_at: string } | undefined;
+  return row?.due_at ?? null;
+}
+
+/**
  * 循环待办的晚间追提醒时刻：没设 resend_minutes、没设 escalation 的循环 todo，
- * 当天 20:00 还没完成就再提醒一次。事件本身在 19:30 之后时不追。
+ * 当天 20:00 还没完成就再提醒一次。事件本身（或 snooze 后的提醒）在 19:30 之后时不追。
  * 返回 UTC ISO；不适用返回 null。
  */
-export function eveningChaseDue(schedule: ScheduleRow, eventAt: string): string | null {
+export function eveningChaseDue(
+  schedule: ScheduleRow,
+  eventAt: string,
+  anchorAt: string = eventAt,
+): string | null {
   if (schedule.kind !== "todo" || schedule.recurrence_json === null) return null;
   if (schedule.resend_minutes > 0 || parseEscalation(schedule.escalation_json) !== null) {
     return null;
   }
   const event = DateTime.fromISO(eventAt, { zone: TZ });
   const chase = localToInstant(event.toISODate() as string, EVENING_CHASE_TIME);
-  const gap = DateTime.fromISO(chase).diff(event, "minutes").minutes;
+  const anchor = DateTime.fromISO(anchorAt, { zone: TZ });
+  const gap = DateTime.fromISO(chase).diff(anchor, "minutes").minutes;
   return gap >= EVENING_CHASE_MIN_GAP_MINUTES ? chase : null;
 }
 
 /** 该日程派生行（:resend）的期望触发时刻：显式 resend_minutes 优先，否则晚间追提醒 */
-function resendDueFor(schedule: ScheduleRow, eventAt: string): string | null {
+function resendDueFor(
+  schedule: ScheduleRow,
+  eventAt: string,
+  anchorAt: string = eventAt,
+): string | null {
   if (schedule.resend_minutes > 0) {
-    return DateTime.fromISO(eventAt).plus({ minutes: schedule.resend_minutes }).toUTC().toISO();
+    return DateTime.fromISO(anchorAt).plus({ minutes: schedule.resend_minutes }).toUTC().toISO();
   }
-  return eveningChaseDue(schedule, eventAt);
+  return eveningChaseDue(schedule, eventAt, anchorAt);
 }
 
 /**
  * 强提醒行的触发前校验。update 会保留 pending 的 :resend 行（本意是别丢掉强提醒），
  * 但用户改了时间、把 resend_minutes 调小/归零、或该事件已被重排删除之后，旧行仍会按
- * 旧时间点打扰一次。这里按当前日程重新判定，并强制 due_at = event_at + resend_minutes。
+ * 旧时间点打扰一次。这里按当前日程重新判定，并强制 due_at = anchor + resend_minutes。
  * 返回 null 表示该行应作废。
  */
 function resendDueOrNull(
@@ -337,7 +364,6 @@ function resendDueOrNull(
   occurrenceKey: string,
   eventAt: string,
 ): string | null {
-  if (resendDueFor(schedule, eventAt) === null) return null;
   // 当前日程已设置 escalation：resend_minutes 被忽略，遗留的 :resend 行一并作废。
   // 否则同一事件会同时收到「强提醒」与「升级链」两条「仍未完成」提醒
   // （先建 resend、后补 escalation 即可触发，复核发现的回归）。
@@ -350,20 +376,16 @@ function resendDueOrNull(
   if (!parentMatchesScheduleTime(eventKey, schedule.time)) return null;
   // 父行已完成（done）时强提醒一并失效：complete 会收敛派生行，这里是第二道防线，
   // 挡住绕过 completeSchedule 直接改库把父行置 done 的路径。pending/notified 均视为在途。
-  const parent = db
-    .prepare(
-      "SELECT 1 FROM occurrences WHERE schedule_id = ? AND occurrence_key = ? AND status IN ('pending','notified')",
-    )
-    .get(schedule.id, eventKey);
-  if (parent === undefined) return null;
-  return resendDueFor(schedule, eventAt);
+  const parentDue = parentDueOf(db, schedule.id, eventKey);
+  if (parentDue === null) return null;
+  return resendDueFor(schedule, eventAt, effectiveAnchor(eventAt, parentDue));
 }
 
 /**
  * 逾期升级行的触发前校验（与 resendDueOrNull 同构）。update 会保留 pending 的 #esc:* 行，
  * 但用户改了 time、缩短/清除了 escalation、或父事件被删/重排之后，旧行仍会按旧排期打扰一次。
  * 这里按当前日程重新判定：该步必须仍存在（1 ≤ N < escalation.length），父事件 key 必须与当前
- * time 对得上且未被取消，due_at 强制等于 event_at + escalation[N]。返回 null 表示该行应作废。
+ * time 对得上且未被取消，due_at 强制等于 anchor + escalation[N]。返回 null 表示该行应作废。
  */
 function escalationDueOrNull(
   db: DatabaseSync,
@@ -386,19 +408,16 @@ function escalationDueOrNull(
   // （父行不限定 #0，见 fireDue 的派生逻辑）。
   if (!parentMatchesScheduleTime(parentKey, schedule.time)) return null;
   // 与 resendDueOrNull 同构：父行 done（已完成）时升级行一并失效，第二道防线
-  const parent = db
-    .prepare(
-      "SELECT 1 FROM occurrences WHERE schedule_id = ? AND occurrence_key = ? AND status IN ('pending','notified')",
-    )
-    .get(schedule.id, parentKey);
-  if (parent === undefined) return null;
-  return DateTime.fromISO(eventAt)
+  const parentDue = parentDueOf(db, schedule.id, parentKey);
+  if (parentDue === null) return null;
+  const anchor = effectiveAnchor(eventAt, parentDue);
+  return DateTime.fromISO(anchor)
     .plus({ minutes: escalation[step] as number })
     .toUTC()
     .toISO();
 }
 
-/** 派生一条升级行：`<parentKey>#esc:<step>`，due_at = event_at + escalation[step]；已存在则忽略 */
+/** 派生一条升级行：`<parentKey>#esc:<step>`，due_at = anchor + escalation[step]；已存在则忽略 */
 function insertEscalation(
   db: DatabaseSync,
   scheduleId: string,
@@ -406,8 +425,9 @@ function insertEscalation(
   eventAt: string,
   step: number,
   escalation: number[],
+  anchorAt: string = eventAt,
 ): void {
-  const due = DateTime.fromISO(eventAt).plus({ minutes: escalation[step] as number });
+  const due = DateTime.fromISO(anchorAt).plus({ minutes: escalation[step] as number });
   db.prepare(
     `INSERT OR IGNORE INTO occurrences (schedule_id, occurrence_key, event_at, due_at, status)
      VALUES (?, ?, ?, ?, 'pending')`,
@@ -442,6 +462,33 @@ function hasDerivedRow(
     )
     .all(scheduleId, head.length, head) as { occurrence_key: string }[];
   return rows.some((r) => r.occurrence_key.includes(suffix));
+}
+
+/**
+ * 计算同一事件前缀下应派生的下一步升级序号：
+ * - 若已有 pending 或 cancelled 的 `#esc:*` 行（仍在排期或被终局作废）→ 返回 null；
+ * - 否则取已触发（notified）的最大 step + 1（从未派生过则为 1），支持 snooze 清掉
+ *   pending `#esc:*` 后从断点续接下一阶梯。
+ */
+function nextEscalationStep(
+  db: DatabaseSync,
+  scheduleId: string,
+  eventPrefix: string,
+): number | null {
+  const head = `${eventPrefix}#`;
+  const rows = db
+    .prepare(
+      "SELECT occurrence_key, status FROM occurrences WHERE schedule_id = ? AND substr(occurrence_key, 1, ?) = ?",
+    )
+    .all(scheduleId, head.length, head) as { occurrence_key: string; status: string }[];
+  let maxNotified = 0;
+  for (const r of rows) {
+    const step = escalationStepOf(r.occurrence_key);
+    if (step === null) continue;
+    if (r.status === "pending" || r.status === "cancelled") return null;
+    if (r.status === "notified" && step > maxNotified) maxNotified = step;
+  }
+  return maxNotified + 1;
 }
 
 /** 到点触发提醒；返回发布的条数 */
@@ -543,29 +590,39 @@ export async function fireDue(db: DatabaseSync, services: Services, at: DateTime
         if (escalation !== null && step !== null && step + 1 < escalation.length) {
           const suffix = `${ESCALATION_SUFFIX}${step}`;
           const parentKey = occ.occurrence_key.slice(0, occ.occurrence_key.length - suffix.length);
-          insertEscalation(db, schedule.id, parentKey, occ.event_at, step + 1, escalation);
+          const parentDue = parentDueOf(db, schedule.id, parentKey);
+          const anchor =
+            parentDue === null ? occ.event_at : effectiveAnchor(occ.event_at, parentDue);
+          insertEscalation(db, schedule.id, parentKey, occ.event_at, step + 1, escalation, anchor);
         }
       } else if (!isResend && schedule.kind === "todo") {
         // 派生「未完成加压」行：升级阶梯下一步 / 到点重发。
         // 锚点从固定的 #0 放宽为「该事件的任意正常提醒行」：晚录入或停机跨过事件时刻时，
         // catchupSweep 会取消 #0、只保留更晚的偏移行，死守 #0 会让阶梯/重发永不启动
         // （README 承诺「到达截止时刻后按阶梯依次重发……直到 complete 才停」）。
-        // 同一事件只允许一条链条：hasDerivedRow 去重，避免 #1 再派生一份。
+        // 同一事件只允许一条链条：hasDerivedRow / nextEscalationStep 去重，避免 #1 再派生一份。
         const eventPrefix = eventPrefixOf(occ.occurrence_key);
         if (eventPrefix !== null) {
+          const anchor = effectiveAnchor(occ.event_at, occ.due_at);
           if (escalation !== null) {
-            // 设置了阶梯：派生出 #esc:1；resend_minutes 被忽略
+            // 设置了阶梯：派生下一步 #esc:N；resend_minutes 被忽略
             // （要么按阶梯加压，要么只重发一次，同一事件不该收到两条「仍未完成」）
-            if (
-              escalation.length > 1 &&
-              !hasDerivedRow(db, schedule.id, eventPrefix, ESCALATION_SUFFIX)
-            ) {
-              insertEscalation(db, schedule.id, occ.occurrence_key, occ.event_at, 1, escalation);
+            const nextStep = nextEscalationStep(db, schedule.id, eventPrefix);
+            if (nextStep !== null && nextStep < escalation.length) {
+              insertEscalation(
+                db,
+                schedule.id,
+                occ.occurrence_key,
+                occ.event_at,
+                nextStep,
+                escalation,
+                anchor,
+              );
             }
           } else {
-            // 「到点后 N 分钟重发」或循环待办的晚间追提醒，都以事件时刻为基准
-            // （用 due_at 会被偏移的提前量带偏）
-            const resendDue = resendDueFor(schedule, occ.event_at);
+            // 「到点后 N 分钟重发」或循环待办的晚间追提醒，以 max(event_at, due_at) 为基准
+            // （提前偏移用 event_at 不被拉早；snooze 后用 due_at 不被立刻触发）
+            const resendDue = resendDueFor(schedule, occ.event_at, anchor);
             if (resendDue !== null && !hasDerivedRow(db, schedule.id, eventPrefix, RESEND_SUFFIX)) {
               db.prepare(
                 `INSERT OR IGNORE INTO occurrences (schedule_id, occurrence_key, event_at, due_at, status)

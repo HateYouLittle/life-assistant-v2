@@ -862,6 +862,89 @@ describe("outbox 投递", () => {
     }
   });
 
+  it("5xx 重试耗尽落入 fallback 的历史行：改路由或重新启用时不自动复活（P0-3）", () => {
+    const env = makeTestEnv({ PROFILE_ROUTE_SECRETS_JSON: JSON.stringify({ default: SECRET }) });
+    try {
+      const insert = env.db.prepare(
+        "INSERT INTO notifications (id, profile_id, kind, title, body_md, created_at) VALUES (?, 'default', 'k', 't', 'b', '2026-01-01T00:00:00.000Z')",
+      );
+      insert.run("n-exhausted");
+      insert.run("n-never-sent");
+      const stamp = "2026-01-01T00:00:00.000Z";
+      const addDelivery = env.db.prepare(
+        `INSERT INTO deliveries (
+           id, notification_id, route_name, status, attempts, confirmed_failures,
+           request_started_at, next_attempt_at, last_error, created_at, updated_at, deterministic_reject
+         ) VALUES (?, ?, 'route-a', 'fallback', ?, ?, NULL, ?, ?, ?, ?, 0)`,
+      );
+      // 模拟 markConfirmedFailure 达到 MAX_CONFIRMED_FAILURES=5 后的终态形状
+      addDelivery.run("d-exhausted", "n-exhausted", 5, 5, stamp, "HTTP 502", stamp, stamp);
+      // 路由停用期间从未发出的行：必须仍可恢复
+      addDelivery.run("d-never-sent", "n-never-sent", 0, 0, stamp, "route removed", stamp, stamp);
+      const rowOf = (id: string): Record<string, unknown> | undefined =>
+        deliveryRows(env.db).find((r) => r.id === id);
+
+      setPushRoute(env.db, "default", { url: "http://127.0.0.1:9/hook", name: "route-b" });
+      assert.equal(
+        rowOf("d-exhausted")?.status,
+        "fallback",
+        "5xx 重试耗尽的历史 fallback 不得在改路由时自动复活",
+      );
+      assert.equal(rowOf("d-never-sent")?.status, "queued", "从未发出的 fallback 仍应恢复投递");
+    } finally {
+      cleanupTestEnv(env);
+    }
+  });
+
+  it("清除静默时段后：已被推迟到窗口结束的 queued 投递立即恢复可投（P0-2）", async () => {
+    const env = makeTestEnv({ PROFILE_ROUTE_SECRETS_JSON: JSON.stringify({ default: SECRET }) });
+    try {
+      await withHookServer(
+        (_req, res) => {
+          res.writeHead(200);
+          res.end("ok");
+        },
+        async (url, captured) => {
+          setPushRoute(env.db, "default", { url });
+          setSetting(env.db, "default", "quiet_hours", coveringQuietWindow());
+          const pub = publishProfile(env.db, env.config, "default", {
+            kind: "k",
+            title: "静默测试",
+            blocks: {},
+          });
+          forceDue(env.db);
+          await drainDue(env.db, env.config);
+          assert.equal(captured.length, 0, "静默时段内不应投出");
+
+          const postponed = deliveryRows(env.db).find((r) => r.notification_id === pub.id);
+          assert.equal(postponed?.status, "queued");
+          assert.ok(
+            Date.parse(String(postponed?.next_attempt_at)) > Date.now() + 60_000,
+            "静默时段应把 next_attempt_at 推到窗口结束",
+          );
+
+          // 通过工具清除静默时段：必须立刻拨回 next_attempt_at，drainDue 不必等到原窗口结束
+          notifyTool(
+            { action: "quiet_hours", clear: true },
+            {
+              profileId: "default",
+              db: env.db,
+              config: env.config,
+              services: {
+                publishProfile: async () => ({ id: "x", deduped: false }),
+                publishGlobal: async () => ({ materialized: 0 }),
+              },
+            },
+          );
+          await drainDue(env.db, env.config);
+          assert.equal(captured.length, 1, "清除静默时段后被推迟的通知应立即投出");
+        },
+      );
+    } finally {
+      cleanupTestEnv(env);
+    }
+  });
+
   it("profile 名为 constructor 时不得命中 Object.prototype（routeSecret 回归）", () => {
     const env = makeTestEnv({ PROFILE_ROUTE_SECRETS_JSON: JSON.stringify({ default: SECRET }) });
     try {

@@ -489,11 +489,11 @@ describe("planCatchups（停机补发判定）", () => {
     }
   });
 
-  it("已经成功跑过：不再补（finished_at 与 scheduled_for 两条证据任一满足即可）", () => {
+  it("已经成功跑过：按 scheduled_for 或无槽位手工运行的 started_at 判定，上一槽位慢任务不得误吞", () => {
     const env = makeTestEnv();
     try {
       const now = atLocal("2026-10-20T09:00:00");
-      // 证据一：成功运行结束于原定时刻之后（无 scheduled_for 对齐也能判断）
+      // 上一槽位（06:00 = 22:00Z）的慢任务跨过 07:00（23:00Z）才结束：不能算覆盖 07:00 槽位
       insertRun(env, {
         jobName: "daily_brief",
         status: "ok",
@@ -501,9 +501,23 @@ describe("planCatchups（停机补发判定）", () => {
         finishedAt: "2026-10-19T23:05:00.000Z",
         scheduledFor: "2026-10-19T22:00:00.000Z",
       });
+      assert.equal(
+        planCatchups(env.db, jobs, now).length,
+        1,
+        "上一槽位慢任务在目标槽位之后结束，不应误吞本轮补发",
+      );
+
+      // 证据一：无 scheduled_for 的手工/启动运行在目标时刻之后开始并成功 → 覆盖
+      env.db.prepare("DELETE FROM job_runs").run();
+      insertRun(env, {
+        jobName: "daily_brief",
+        status: "ok",
+        startedAt: "2026-10-19T23:05:00.000Z",
+        finishedAt: "2026-10-19T23:06:00.000Z",
+      });
       assert.deepEqual(planCatchups(env.db, jobs, now), []);
 
-      // 证据二：更晚的触发已有成功记录（scheduled_for >= 原定时刻）
+      // 证据二：目标槽位或更晚槽位已有成功记录（scheduled_for >= 原定时刻）→ 覆盖
       env.db.prepare("DELETE FROM job_runs").run();
       insertRun(env, {
         jobName: "daily_brief",

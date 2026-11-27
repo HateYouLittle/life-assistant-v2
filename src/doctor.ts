@@ -10,10 +10,10 @@ import {
   urlHost,
 } from "./config.js";
 import { BACKUP_STALE_HOURS, backupStatus } from "./core/backup.js";
-import { getSchemaVersion, openDatabase, SCHEMA_VERSION } from "./core/database.js";
+import { getSchemaVersion, SCHEMA_VERSION } from "./core/database.js";
 import { schemaFingerprint, storedSchemaFingerprint } from "./core/fingerprint.js";
 import { holidaySourceUrls, requiredYears } from "./core/holiday.js";
-import { fetchJson } from "./core/http.js";
+import { fetchJson, HttpError } from "./core/http.js";
 import { CATCHUP_POLICY, previousFireTime } from "./core/jobs.js";
 import { loadEd25519PrivateKey } from "./core/qweather-jwt.js";
 import { applySecureUmask, isWildcardBindHost } from "./core/security.js";
@@ -25,10 +25,8 @@ import { now, todayIso } from "./time.js";
  * 起因：JWT 私钥是**惰性加载**的（首次签发才读文件），DATA_DIR 写错要到首次写入才发现，
  * 弱 token 只在绑定非回环时拒绝……用户没有任何一处能一次看清这些。
  *
- * 不删任何数据：唯一会写的业务动作是数据目录可写性探针（用完即删）。
- * 注意数据库检查与 daemon 共用 openDatabase，因此会应用附加式的 schema 升级
- * （老库会被升级到当前版本），需要数据目录可写。
- * 网络检查默认跳过（`--network` 打开），避免内网环境里 doctor 卡住。
+ * 对数据库只读打开，绝不隐式写库或执行 schema 迁移（唯一会写的动作是数据目录可写性探针，
+ * 用完即删）。网络检查默认跳过（`--network` 打开），避免内网环境里 doctor 卡住。
  */
 
 export type CheckLevel = "ok" | "warn" | "fail";
@@ -114,35 +112,46 @@ function checkDatabase(config: ResolvedConfig): CheckResult[] {
   if (!existsSync(config.dbPath)) {
     return [warn(name, `${config.dbPath} 还不存在（首次启动会创建）`)];
   }
+  let db: DatabaseSync | undefined;
   try {
-    // 与 daemon 共用同一入口：需要 schema 升级时先备份（doctor 是「第一次启动前」最常跑的动作，
-    // 不传 backupDir 会让这次升级失去迁移前快照）。
-    const db = openDatabase(config.dbPath, { backupDir: config.backupDir });
-    try {
-      const integrity = db.prepare("PRAGMA quick_check").get() as
-        | { quick_check?: string }
-        | undefined;
-      const schemaVersion = getSchemaVersion(db);
-      const value = integrity?.quick_check ?? "unknown";
-      if (value !== "ok") return [fail(name, `完整性检查未通过：${value}`)];
-      const notes: CheckResult[] = [
-        ok(name, `完整性 ok，schema v${schemaVersion}（程序支持 v${SCHEMA_VERSION}）`),
-      ];
-      const notifications = db.prepare("SELECT COUNT(*) AS n FROM notifications").get() as {
-        n: number;
-      };
-      const pending = db
-        .prepare(
-          "SELECT COUNT(*) AS n FROM deliveries WHERE status IN ('queued','sending','failed')",
-        )
-        .get() as { n: number };
-      notes.push(ok("outbox", `通知 ${notifications.n} 条，待投递/在途/失败 ${pending.n} 条`));
-      return notes;
-    } finally {
-      db.close();
+    // 只读打开：诊断命令绝不能在 daemon 运行期间悄悄写库、改 WAL 或隐式升级 schema。
+    db = new DatabaseSync(config.dbPath, { readOnly: true });
+    const integrity = db.prepare("PRAGMA quick_check").get() as
+      | { quick_check?: string }
+      | undefined;
+    const schemaVersion = getSchemaVersion(db);
+    const value = integrity?.quick_check ?? "unknown";
+    if (value !== "ok") return [fail(name, `完整性检查未通过：${value}`)];
+    const notes: CheckResult[] = [];
+    if (schemaVersion > SCHEMA_VERSION) {
+      notes.push(
+        fail(
+          name,
+          `数据库 schema v${schemaVersion} 高于当前程序支持 v${SCHEMA_VERSION}（禁止降级运行）`,
+        ),
+      );
+    } else if (schemaVersion < SCHEMA_VERSION) {
+      notes.push(
+        warn(
+          name,
+          `完整性 ok，schema v${schemaVersion}（低于程序 v${SCHEMA_VERSION}，下次启动 daemon 会先备份并自动升级）`,
+        ),
+      );
+    } else {
+      notes.push(ok(name, `完整性 ok，schema v${schemaVersion}（程序支持 v${SCHEMA_VERSION}）`));
     }
+    const notifications = db.prepare("SELECT COUNT(*) AS n FROM notifications").get() as {
+      n: number;
+    };
+    const pending = db
+      .prepare("SELECT COUNT(*) AS n FROM deliveries WHERE status IN ('queued','sending','failed')")
+      .get() as { n: number };
+    notes.push(ok("outbox", `通知 ${notifications.n} 条，待投递/在途/失败 ${pending.n} 条`));
+    return notes;
   } catch (e) {
     return [fail(name, e instanceof Error ? e.message : String(e))];
+  } finally {
+    if (db?.isOpen) db.close();
   }
 }
 
@@ -559,9 +568,11 @@ async function checkNetwork(config: ResolvedConfig): Promise<CheckResult[]> {
   // 节假日数据源：按 daemon 的同一份 URL 列表与同一套判定（fetchJson，非 2xx 一律失败）检查，
   // 且年份取 requiredYears()（10 月起包含下一年）—— 写死某一年时，自检在 10 月后
   // 根本覆盖不到「次年数据还没发布」这个真实故障点。
+  const currentYear = Number(todayIso().slice(0, 4));
   for (const year of requiredYears()) {
     let lastError = "未知错误";
     let reachable = false;
+    let allNotFound = true;
     for (const url of holidaySourceUrls(year)) {
       try {
         await fetchJson(url, 8000);
@@ -569,10 +580,21 @@ async function checkNetwork(config: ResolvedConfig): Promise<CheckResult[]> {
         reachable = true;
         break;
       } catch (e) {
+        if (!(e instanceof HttpError && e.status === 404)) allNotFound = false;
         lastError = e instanceof Error ? e.message : String(e);
       }
     }
-    if (!reachable) results.push(fail(`网络：节假日数据源 ${year}`, `不可用：${lastError}`));
+    if (!reachable) {
+      // 次年节假日数据在国务院公布前（10–11 月）上游全源 404 属正常待公布状态，与
+      // core/holiday.ts 的 pending 口径对齐，报 warn 而不是 fail；当年 404 或非 404 故障仍报 fail。
+      if (year > currentYear && allNotFound) {
+        results.push(
+          warn(`网络：节假日数据源 ${year}`, "尚未公布（全源 404，待国务院公布后自动补齐）"),
+        );
+      } else {
+        results.push(fail(`网络：节假日数据源 ${year}`, `不可用：${lastError}`));
+      }
+    }
   }
 
   if (config.qweatherHost !== undefined) {
@@ -612,13 +634,15 @@ export async function runDoctor(
   }
   checks.push(ok("配置解析", `.env 已读取，DATA_DIR=${config.dataDir}`));
   checks.push(checkDataDir(config));
-  // 必须在 openDatabase 之前：后者会在迁移后把指纹对账到当前结构，届时永远「一致」。
   checks.push(checkSchemaFingerprint(config));
   checks.push(...checkDatabase(config));
   // 鉴权与私钥检查都必须基于「实际会被 daemon 读取的那份 env」，不能偷看 process.env
   checks.push(checkAuth(config));
   checks.push(checkQweather(config, env));
-  checks.push(checkBackups(config));
+  // --live 的 checkLiveBackup（含新鲜度与深校验）是 checkBackups 的严格超集，避免同一份报告出现矛盾结论
+  if (opts.live !== true) {
+    checks.push(checkBackups(config));
+  }
   // 默认不碰网络：`--live` 才会连本机 daemon（未启动/内网环境下自检不能卡住）
   if (opts.live === true) {
     checks.push(...(await checkLive(config)));

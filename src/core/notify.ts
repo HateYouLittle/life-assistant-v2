@@ -419,19 +419,44 @@ export function recoverStaleSending(db: DatabaseSync): void {
  * 只是「入队时用的名字」。一旦用户改过名（setPushRoute）或清空后换名重建，按名匹配就再也
  * 匹配不到那些行 —— 它们会永远停在 fallback，而用户侧没有任何补救入口。
  *
- * 三个条件缺一不可：
+ * 四个条件缺一不可：
  * - `request_started_at IS NULL`：已发出过请求的行（无论结果确定与否）不盲重发。
  * - `deterministic_reject = 0`：被 4xx/3xx 确定性拒绝的行不重投 —— 换路由也还是同一个
  *   webhook 在拒，重发只会再被拒一次，还会在用户侧凭空多出一条「本不该有的」推送。
- *   走到 markTerminalFallback 的都是这类，与「从未发出过」曾共用 request_started_at 这一位，
- *   按 profile 捞行后就再也无法区分了。
+ * - `confirmed_failures < MAX_CONFIRMED_FAILURES`：因 5xx 重试耗尽而落入 fallback 终态的
+ *   历史通知不得在改路由/重新启用时全量复活；人工确认后走 `retryDeliveries`。
+ * - `transport_failures = 0`：传输失败耗尽的行同理不自动复活。
  */
 function requeueRoute(db: DatabaseSync, profileId: string): void {
   db.prepare(
     `UPDATE deliveries SET status = 'queued', generation = generation + 1, next_attempt_at = ?, updated_at = ?
      WHERE status = 'fallback' AND request_started_at IS NULL AND deterministic_reject = 0
+       AND confirmed_failures < ? AND transport_failures = 0
        AND notification_id IN (SELECT id FROM notifications WHERE profile_id = ?)`,
-  ).run(nowIso(), nowIso(), profileId);
+  ).run(nowIso(), nowIso(), MAX_CONFIRMED_FAILURES, profileId);
+}
+
+/**
+ * 静默时段清除或缩短后，把该 Profile 被静默窗口推迟（next_attempt_at 在未来且尚未尝试）的
+ * queued 投递拨回立即可投并触发一次 drain。若新窗口仍覆盖当前时刻，drainDue 会按新窗口
+ * 结束时刻重新安排，不会提前送出。
+ */
+export function resumeQuietDeliveries(
+  db: DatabaseSync,
+  config: ResolvedConfig,
+  profileId: string,
+): number {
+  const ts = nowIso();
+  const res = db
+    .prepare(
+      `UPDATE deliveries SET next_attempt_at = ?, updated_at = ?
+       WHERE status = 'queued' AND attempts = 0 AND next_attempt_at > ?
+         AND notification_id IN (SELECT id FROM notifications WHERE profile_id = ?)`,
+    )
+    .run(ts, ts, ts, profileId);
+  const changes = Number(res.changes);
+  if (changes > 0) drainSoon(db, config);
+  return changes;
 }
 
 /** 一次手动重试最多叫醒多少行：45s 的 drain 预算塞不下更多，超出部分计入 skipped */
@@ -462,7 +487,7 @@ export interface RetryDeliveriesResult {
  * 手动把失败投递重新入队（用户说「这条没发出去，再发一次」）。
  *
  * 与自动重试的分工：drain 的退避阶梯只处理 failed；fallback 是**终态**，只有
- * ① 路由变更（requeueRoute，且排除确定性拒绝）② 本函数（用户显式要求）能叫醒它。
+ * ① 路由变更（requeueRoute，且排除确定性拒绝与重试耗尽行）② 本函数（用户显式要求）能叫醒它。
  * 因此这里**不看** deterministic_reject —— 用户按下重试就是对「先别重发」判断的覆盖。
  *
  * 重置口径：attempts / confirmed_failures / transport_failures 归零（新一轮的失败计数），
@@ -470,10 +495,13 @@ export interface RetryDeliveriesResult {
  * 不再因原来的截止时刻被 drain 直接作废），last_error = NULL、request_started_at = NULL
  * （回到「从未发出过」），generation+1（drain 的请求 id 里带世代，便于对端区分）。
  *
- * `request_id` **刻意保留**：已发出但结果不确定的投递（transport_failure）必须复用同一个
- * X-Request-ID，否则重试可能让对端重复投递一条它其实已经收到的通知；被确定性拒绝的行
- * 没在对端落库，复用旧 id 也无害。`route_name` 同理保留 —— drain 的 route drift 分支会用
- * 当前路由名改写它。
+ * `request_id` 分档处理：
+ * - 不确定投递（`transport_failures > 0` 或 `request_started_at IS NOT NULL`）：**保留**旧
+ *   `request_id`，避免对端其实已收到却被重复投递；
+ * - 确定未送达的行（4xx 确定性拒绝 / 5xx 确认失败 / 从未发出）：清空 `request_id`，
+ *   让下一次 `deliverOne` 按递增后的 `generation` 生成新 `X-Request-ID`，既避免被对端
+ *   幂等窗静默吞掉，也让 `generation + 1` 真正生效。
+ * `route_name` 同理保留 —— drain 的 route drift 分支会用当前路由名改写它。
  *
  * `deterministic_reject` 归零：这一列只用来让 requeueRoute 区分「确定性拒绝」与「从未发出过」。
  * 手动重试后该行已不再处于终态，若保留旧值，一旦它之后又因路由缺失落回 fallback，
@@ -532,6 +560,10 @@ export function retryDeliveries(
          next_attempt_at = ?,
          expire_at = NULL,
          last_error = NULL,
+         request_id = CASE
+           WHEN transport_failures > 0 OR request_started_at IS NOT NULL THEN request_id
+           ELSE NULL
+         END,
          request_started_at = NULL,
          deterministic_reject = 0,
          generation = generation + 1,

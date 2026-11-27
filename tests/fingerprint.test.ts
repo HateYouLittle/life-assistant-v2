@@ -187,19 +187,23 @@ describe("doctor 结构指纹检查", () => {
       assert.match(missingCheck?.detail ?? "", /还没有结构指纹/);
 
       // 写一个错误指纹：模拟手工 ALTER 后未对账
-      // （上一次 runDoctor 的数据库检查已重新写入正确值，这里用 upsert 覆盖）
+      const bogus = "deadbeef".repeat(8);
       env.db
         .prepare(
           "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
         )
-        .run(SCHEMA_FINGERPRINT_KEY, "deadbeef".repeat(8));
+        .run(SCHEMA_FINGERPRINT_KEY, bogus);
       const drifted = await runDoctor(base);
       const driftCheck = drifted.checks.find((c) => c.name === "结构指纹");
       assert.equal(driftCheck?.level, "warn", JSON.stringify(drifted.checks));
       assert.match(driftCheck?.detail ?? "", /不一致|手工 ALTER/);
       assert.equal(drifted.failed, 0, "指纹漂移只该是 warn，不能改变退出码");
-      // 紧接着的数据库检查会打开库并对账：修复后 stored 必须与当前结构一致
-      assert.equal(storedSchemaFingerprint(env.db), schemaFingerprint(env.db));
+      // doctor 严格只读开库：不得在诊断时悄悄写库覆盖 meta.schema_fingerprint
+      assert.equal(
+        storedSchemaFingerprint(env.db),
+        bogus,
+        "只读诊断不得改写 meta.schema_fingerprint",
+      );
     } finally {
       cleanupTestEnv(env);
     }

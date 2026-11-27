@@ -157,8 +157,8 @@ CI（`.github/workflows/ci.yml`）在 Node 22.16.0、22 与 24 上按此顺序�
 - 写路径幂等：`expense add` / `schedule add` 的可选 `request_id` 落 `client_token`（分范围唯一）。
   新增有副作用的写工具应沿用同一模式——插入撞唯一索引后按 token 查回原记录并标 `已存在`，
   不要只在应用层「先查后写」（并发/MCP 重试下不可靠）。
-- 打开老库可能升级 schema 的入口（daemon、`doctor`、`db:cleanup:preview`）都传
-  `openDatabase(dbPath, { backupDir: config.backupDir })`；新增 CLI 若会打开主库也要这样传，
+- 打开老库可能升级 schema 的入口（daemon、`db:cleanup:preview`）都传
+  `openDatabase(dbPath, { backupDir: config.backupDir })`（`doctor` 严格只读开库，不触发迁移）；新增 CLI 若会读写打开主库也要这样传，
   否则前滚不会有迁移前快照（仅 warn）。
 - 所有 HTTP 请求都过 Host/Origin 守卫：缺 Host 或不在允许名单 → 403；带 Origin 时必须同源（没有任何路径豁免 Origin 校验）
   （无 Origin 的 CLI/agent 放行）。绑定 `0.0.0.0` 或经反代/域名访问时，把实际 Host 写进

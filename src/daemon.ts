@@ -12,7 +12,7 @@ import { z } from "zod";
 import { bindHost, loadConfig, parseProfileId, type ResolvedConfig, urlHost } from "./config.js";
 import { bearerToken, resolveIdentity, tokenFingerprint } from "./core/auth.js";
 import { openDatabase } from "./core/database.js";
-import { createInFlightTracker, type InFlightTracker } from "./core/inflight.js";
+import { createInFlightTracker, type InFlightTracker, waitWithTimeout } from "./core/inflight.js";
 import { createJobRunner, type JobRunner } from "./core/job-runner.js";
 import { CATCHUP_POLICY, markInterruptedJobRuns, runStartupCatchups } from "./core/jobs.js";
 import { acquireDaemonLock } from "./core/lock.js";
@@ -67,11 +67,6 @@ async function buildMcpServer(
   db: DatabaseSync,
   config: ResolvedConfig,
 ): Promise<{ server: McpServer; transport: StreamableHTTPServerTransport }> {
-  // 会话一建立就登记 Profile：只调用 notify.pull / 天气等只读工具的 Profile 此前
-  // 永远不会写 profiles 表，而每日简报/预警巡检只遍历 listProfiles()，会导致
-  // 「纯 pull 型 Profile 收不到简报」以及无法把个人账本转给该 Profile。
-  // 放在 buildMcpServer 而非响应之后，保证 initialize 返回时行已落库。
-  ensureProfile(db, profileId);
   const server = new McpServer({ name: "life-assistant", version: VERSION });
   const services = createServices(db, config);
   for (const { def } of allTools()) {
@@ -105,6 +100,10 @@ async function buildMcpServer(
   const transport = new StreamableHTTPServerTransport({
     sessionIdGenerator: () => randomUUID(),
     onsessioninitialized: (sessionId) => {
+      // 会话真正 initialize 成功后再登记 Profile：
+      // 1) 纯 pull / 只读型 Profile 在 initialize 返回时即已落库，能收到简报也能被转账本；
+      // 2) 非 initialize 的无效请求被 transport 拒绝时不会触发此回调，避免制造幽灵 Profile。
+      ensureProfile(db, profileId);
       sessions.set(sessionId, { profileId, server, transport, lastSeen: Date.now() });
     },
     onsessionclosed: (sessionId) => {
@@ -748,21 +747,16 @@ export async function startDaemon(env: NodeJS.ProcessEnv = process.env): Promise
         // 若先等 inFlightJobs 再等 onStart，补发刚启动的 job（如 daily_backup 的 VACUUM）
         // 会落在两次等待之间的缝隙里，db.close() 之后仍在写库。
         if (onStartTasks.length > 0) {
-          await Promise.race([
-            Promise.allSettled(onStartTasks),
-            new Promise<void>((resolve) => setTimeout(resolve, 3000).unref()),
-          ]);
+          await waitWithTimeout(Promise.allSettled(onStartTasks), 3000);
         }
         // 再等 cron job / tick 收敛：它们可能在 await 网络后发布通知并触发新一轮 drain。
         // 停止定时器后不会再有新 job 启动；循环是为了兜住「等待期间刚好进入 finally」的窗口。
         const jobDeadline = Date.now() + JOB_SHUTDOWN_WAIT_MS;
         while (inFlightJobs.size > 0 && Date.now() < jobDeadline) {
-          await Promise.race([
+          await waitWithTimeout(
             Promise.allSettled([...inFlightJobs.values()]),
-            new Promise<void>((resolve) =>
-              setTimeout(resolve, Math.min(250, Math.max(0, jobDeadline - Date.now()))).unref(),
-            ),
-          ]);
+            Math.min(250, Math.max(0, jobDeadline - Date.now())),
+          );
         }
         // 超时僵尸：已从 inFlight 摘掉、但 handler 仍在后台跑。给 2s grace 让它们收敛，
         // 收不回就 warn 后继续关库 —— 迟到写入会撞 "database is not open"（job-runner 里
@@ -772,12 +766,7 @@ export async function startDaemon(env: NodeJS.ProcessEnv = process.env): Promise
           logger.warn(
             `停机时仍有 ${jobRunner.zombies.size} 个超时任务在后台运行（${names}），最多再等 2s`,
           );
-          await Promise.race([
-            Promise.allSettled([...jobRunner.zombies.values()]),
-            // 这里**不能** unref：停机时事件循环很可能只剩这一个 handle，unref 后这个
-            // race 可能永远不 resolve，后面的 cancelPendingDrain/db.close() 就都被跳过
-            new Promise<void>((resolve) => setTimeout(resolve, 2000)),
-          ]);
+          await waitWithTimeout(Promise.allSettled([...jobRunner.zombies.values()]), 2000);
           if (jobRunner.zombies.size > 0) {
             logger.warn(
               `仍有 ${jobRunner.zombies.size} 个超时任务未收敛（${[...jobRunner.zombies.keys()].join(", ")}），继续关库`,
@@ -803,10 +792,7 @@ export async function startDaemon(env: NodeJS.ProcessEnv = process.env): Promise
         // 在途的 outbox 投递也有 10s 级网络超时：不等它收敛就会在关库后继续写。
         // 与 onStart 一样给个上界，避免停机被长时间拖住（没有在途投递时 waitForDrain 立即返回）。
         const drainGraceMs = 10_000;
-        await Promise.race([
-          waitForDrain(),
-          new Promise<void>((resolve) => setTimeout(resolve, drainGraceMs).unref()),
-        ]);
+        await waitWithTimeout(waitForDrain(), drainGraceMs);
         // onStart 理论上也可能发布；关库前再清一次可能新排的 drain（未投出的行留待下次启动）。
         cancelPendingDrain();
         for (const [id, session] of [...sessions]) dropSession(id, session);

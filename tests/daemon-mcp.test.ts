@@ -254,6 +254,24 @@ describe("/mcp 鉴权", () => {
     }
   });
 
+  it("未建立会话的非 initialize 请求不得在 profiles 表制造幽灵 Profile（P0-6）", async () => {
+    const harness = await startHarness();
+    try {
+      const response = await fetch(`http://127.0.0.1:${harness.port}/mcp`, {
+        method: "POST",
+        headers: { ...headers(), "X-Hermes-Profile": "ghost-profile" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 99, method: "tools/list" }),
+      });
+      assert.equal(response.status, 400);
+      const row = harness.env.db
+        .prepare("SELECT id FROM profiles WHERE id = 'ghost-profile'")
+        .get();
+      assert.equal(row, undefined, "被 transport 拒绝的请求不得写入 profiles 表");
+    } finally {
+      await harness.close();
+    }
+  });
+
   it("Profile token 绑定自己的 Profile：忽略 X-Hermes-Profile，会话与 token 不一致时 403", async () => {
     const bestieToken = "b".repeat(64);
     const defaultToken = "d".repeat(64);

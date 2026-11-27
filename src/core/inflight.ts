@@ -20,6 +20,26 @@ export interface InFlightTracker {
   readonly size: number;
 }
 
+/**
+ * 带超时上界的等待：timer **绝不** `.unref()`（停机时事件循环可能只剩这一个 handle，
+ * unref 会让进程跳过后续 `db.close()` / `lock.release()` 直接退出），
+ * 并在 `promise` 提前结束时 `clearTimeout`（避免正常停机被残留定时器白拖满上界）。
+ */
+export async function waitWithTimeout(promise: Promise<unknown>, timeoutMs: number): Promise<void> {
+  const ms = Math.max(0, timeoutMs);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      promise,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, ms);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 export function createInFlightTracker(): InFlightTracker {
   const pending = new Set<Promise<void>>();
   let closed = false;
@@ -45,11 +65,7 @@ export function createInFlightTracker(): InFlightTracker {
       while (pending.size > 0) {
         const remaining = deadline - Date.now();
         if (remaining <= 0) break;
-        await Promise.race([
-          Promise.allSettled([...pending]),
-          // 不能 unref：停机时事件循环可能只剩这一个定时器，unref 后 race 永远不 resolve
-          new Promise<void>((resolve) => setTimeout(resolve, Math.min(250, remaining))),
-        ]);
+        await waitWithTimeout(Promise.allSettled([...pending]), Math.min(250, remaining));
       }
       return pending.size;
     },

@@ -591,8 +591,11 @@ export function snoozeSchedule(
       "UPDATE occurrences SET due_at = ?, status = 'pending' WHERE schedule_id = ? AND occurrence_key = ?",
     ).run(dueAt, id, target.occurrence_key);
     if (eventPrefix !== null) {
+      // 删除尚未触发（pending）的派生行（:resend / #esc:*），避免旧派生行在原时刻提前打扰，
+      // 同时不留下 cancelled 墓碑 —— 否则推迟后的主提醒再次触发时，hasDerivedRow 与主键
+      // 唯一约束会永久阻止重新派生强提醒 / 晚间追提醒 / 逾期升级链。
       db.prepare(
-        `UPDATE occurrences SET status = 'cancelled'
+        `DELETE FROM occurrences
          WHERE schedule_id = ? AND status = 'pending' AND occurrence_key != ?
            AND substr(occurrence_key, 1, ?) = ?
            AND (substr(occurrence_key, -length(?)) = ? OR instr(occurrence_key, ?) > 0)`,

@@ -4,7 +4,12 @@ import { DateTime } from "luxon";
 import { resetQweatherStateForTests, saveLocation } from "../src/core/qweather.js";
 import { allTools, type PublishInput, type ToolContext } from "../src/core/registry.js";
 import { setSetting } from "../src/core/settings.js";
-import { runAlertWatch, runDailyBrief, weatherTool } from "../src/modules/weather/index.js";
+import {
+  runAlertWatch,
+  runDailyBrief,
+  runEveningBrief,
+  weatherTool,
+} from "../src/modules/weather/index.js";
 import { TZ, nowIso, todayIso } from "../src/time.js";
 import {
   cleanupTestEnv,
@@ -59,7 +64,10 @@ function handlerFor(url: string, over: { alertCoord?: string } = {}): unknown {
   }
   if (url.includes("/weather/v1/current")) return v1Current();
   if (url.includes("/weather/v1/daily")) {
-    return v1Daily([v1Day({ start: localDayStart(todayIso()) })]);
+    return v1Daily([
+      v1Day({ start: localDayStart(todayIso()) }),
+      v1Day({ start: localDayStart(dayOffset(1)) }),
+    ]);
   }
   if (url.includes("/weatheralert/v1/current")) {
     if (over.alertCoord !== undefined && url.includes(over.alertCoord)) {
@@ -546,6 +554,40 @@ describe("weather 出行模式：简报与预警巡检", () => {
           );
         },
       );
+    } finally {
+      cleanupTestEnv(env);
+    }
+  });
+
+  it("晚报按「明天」判定出行计划：明天出发看目的地，今天返程切回常驻城市（P0-8）", async () => {
+    const env = makeTestEnv(ENV);
+    try {
+      saveLocation(env.db, "default", HOME);
+      await withMockFetch(handlerFor, async () => {
+        // 明天才出发（start = +1, end = +3）：今晚的晚报应播目的地上海（出行中）
+        await setTravel(env, "上海", 1, 3);
+        await runEveningBrief();
+        const departing = env.db
+          .prepare(
+            "SELECT body_md FROM notifications WHERE profile_id = 'default' AND kind = 'weather.evening'",
+          )
+          .get() as { body_md: string } | undefined;
+        assert.ok(departing !== undefined);
+        assert.match(departing.body_md, /明天 上海（出行中）/, "明天出发时晚报应看目的地天气");
+
+        // 清通知并改为今天返程（start = -2, end = 0）：明天已在家，今晚晚报应切回北京
+        env.db.prepare("DELETE FROM notifications").run();
+        await setTravel(env, "上海", -2, 0);
+        await runEveningBrief();
+        const returned = env.db
+          .prepare(
+            "SELECT body_md FROM notifications WHERE profile_id = 'default' AND kind = 'weather.evening'",
+          )
+          .get() as { body_md: string } | undefined;
+        assert.ok(returned !== undefined);
+        assert.match(returned.body_md, /明天 北京 /);
+        assert.doesNotMatch(returned.body_md, /出行中/, "今天返程时晚报应切回常驻城市天气");
+      });
     } finally {
       cleanupTestEnv(env);
     }

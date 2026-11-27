@@ -367,10 +367,12 @@ export function previousFireTime(expr: string, at: DateTime): DateTime | null {
  * 补发规划与「规划后、执行前」的二次确认共用同一判定。
  *
  * 两个条件任一成立即算覆盖：
- * - `finished_at >= scheduledFor`：最近一次成功运行发生在这次原定触发之后
- *   （典型：停机跨过触发时刻，重启后手工/cron 已经跑过）；
- * - `scheduled_for >= scheduledFor`：更晚的触发已经有了成功记录（cron 的
- *   scheduled_for 即本次原定时刻，直接比较最准）。
+ * - `scheduled_for >= scheduledFor`：本槽位或更晚槽位的定时/补发运行已经成功；
+ * - `scheduled_for IS NULL AND started_at >= scheduledFor`：无原定槽位的手工/启动运行
+ *   在目标时刻之后开始并成功完成。
+ *
+ * 不能用 `finished_at >= scheduledFor`：上一槽位的慢任务（如 06:40 的巡检在 07:00:02 才结束，
+ * 或昨日补发跨过 07:00）会误满足 `finished_at >= 07:00`，从而静默吞掉 07:00 槽位的启动补发。
  */
 function hasSuccessfulRunCovering(
   db: DatabaseSync,
@@ -381,7 +383,7 @@ function hasSuccessfulRunCovering(
     .prepare(
       `SELECT 1 AS hit FROM job_runs
        WHERE job_name = ? AND status = 'ok'
-         AND ((finished_at IS NOT NULL AND finished_at >= ?) OR scheduled_for >= ?)
+         AND (scheduled_for >= ? OR (scheduled_for IS NULL AND started_at >= ?))
        LIMIT 1`,
     )
     .get(jobName, scheduledFor, scheduledFor) as { hit: number } | undefined;

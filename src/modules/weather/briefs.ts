@@ -194,7 +194,39 @@ interface ProfilePlaceContext {
 }
 
 /**
- * 早报/晚报/预警巡检共用骨架：检查 QWeather 配置（缺失则 warn 并返回）→ `prepare`
+ * 遍历所有已知 Profile 的共用骨架（不强制要求配置 QWeather，供早报/晚报等可降级简报复用）。
+ */
+async function forEachProfile<P>(opts: {
+  failLog: (profileId: string, e: unknown) => void;
+  prepare?: (rt: Runtime) => P | null;
+  run: (
+    ctx: {
+      rt: Runtime;
+      host: string | undefined;
+      key: string | undefined;
+      profileId: string;
+      cityCache: Map<string, LocationInfo>;
+    },
+    prepared: P,
+  ) => Promise<void>;
+}): Promise<void> {
+  const rt = runtime();
+  const prepared = opts.prepare === undefined ? (undefined as P) : opts.prepare(rt);
+  if (prepared === null) return;
+  const host = rt.config.qweatherHost;
+  const key = rt.config.qweatherKey;
+  const cityCache = new Map<string, LocationInfo>();
+  for (const profileId of listProfiles(rt.db)) {
+    try {
+      await opts.run({ rt, host, key, profileId, cityCache }, prepared);
+    } catch (e) {
+      opts.failLog(profileId, e);
+    }
+  }
+}
+
+/**
+ * 预警巡检骨架：必须配置 QWeather（缺失则 warn 并返回）→ `prepare`
  * （遍历前的一次性预备，返回 null 即中止）→ 建 cityCache → 按 listProfiles 逐个 Profile
  * 执行 `run`，每个 Profile 各自 try/catch（失败只记日志，不影响其它 Profile）。
  */
@@ -224,7 +256,8 @@ async function forEachProfilePlace<P>(opts: {
 }
 
 /**
- * 每日简报：确定性组装，无 LLM；单边数据失败用另一侧，全部失败不发送。
+ * 每日简报：确定性组装，无 LLM；天气与日程/纪念日/假期各自隔离，未配置 QWeather 或
+ * 天气失败时只省略天气行，仅当所有段都为空时才跳过发布。
  *
  * `at` = 这次运行对应的**参考时刻**：cron/手动调用传当前时刻（缺省 now()），
  * 启动补发则传「错过的那次原定触发时刻」。`DAILY_BRIEF_CRON` 是可配置项，配到 18:00
@@ -232,13 +265,15 @@ async function forEachProfilePlace<P>(opts: {
  * dedupeKey 并吞掉当晚的正常简报（与 B1 是同一缺陷的另一半）。
  */
 export async function runDailyBrief(at?: DateTime): Promise<void> {
-  await forEachProfilePlace({
-    skipLog: "每日简报跳过：未配置 QWeather",
+  await forEachProfile({
     failLog: (profileId, e) => logger.error(`每日简报失败 ${profileId}: ${errorMessage(e)}`),
     // 业务日锚定参考时刻：简报里的「今日日程/下个假期/假期提示」与 dedupeKey 都用它。
     // 预警缓存与巡检间隔对齐（P1-9）：早报与巡检共用同一缓存键，若这里按固定 10 分钟
     // 写缓存，会让随后那一轮巡检重新出网；用同一个 TTL 口径让两次自动查询共享结果。
     prepare: (rt) => {
+      if (rt.config.qweatherHost === undefined || rt.config.qweatherKey === undefined) {
+        logger.warn("每日简报：未配置 QWeather，将省略天气行");
+      }
       const calendarToday = (at ?? now()).setZone(TZ).toISODate() ?? todayIso();
       const tomorrow = addDays(calendarToday, 1);
       const periods =
@@ -259,48 +294,57 @@ export async function runDailyBrief(at?: DateTime): Promise<void> {
       { rt, host, key, profileId, cityCache },
       { calendarToday, tomorrow, periods, alertTtlMs },
     ) => {
-      // 与工具查询同一解析口径：窗口内出行计划 > 已保存位置 > DEFAULT_CITY。
-      // saved location 直接复用（含显式选定时的 lat/lon/cityId）：按城市名重新 Geo 查询
-      // 会重新取「第一个同名结果」，可能偏离用户选定的位置，也会多消耗 GeoAPI 配额。
-      const place = await resolveProfilePlace(
-        rt.db,
-        host,
-        key,
-        rt.config.defaultCity,
-        profileId,
-        cityCache,
-        calendarToday,
-      );
-      const loc = place.loc;
-      const [cur, fc, air, alertList] = await Promise.all([
-        currentWeather(rt.db, host, key, loc).catch(() => null),
-        forecast(rt.db, host, key, loc, 7).catch(() => null),
-        airQuality(rt.db, host, key, loc).catch(() => null),
-        alerts(rt.db, host, key, loc, alertTtlMs).catch(() => null),
-      ]);
-      if (cur === null && fc === null) {
-        logger.warn(`每日简报跳过 ${profileId}(${loc.city})：天气与预报均失败`);
-        return;
+      const notes: string[] = [];
+      let cityKey = rt.config.defaultCity;
+      if (host !== undefined && key !== undefined) {
+        try {
+          // 与工具查询同一解析口径：窗口内出行计划 > 已保存位置 > DEFAULT_CITY。
+          // saved location 直接复用（含显式选定时的 lat/lon/cityId）：按城市名重新 Geo 查询
+          // 会重新取「第一个同名结果」，可能偏离用户选定的位置，也会多消耗 GeoAPI 配额。
+          const place = await resolveProfilePlace(
+            rt.db,
+            host,
+            key,
+            rt.config.defaultCity,
+            profileId,
+            cityCache,
+            calendarToday,
+          );
+          const loc = place.loc;
+          cityKey = loc.city;
+          const [cur, fc, air, alertList] = await Promise.all([
+            currentWeather(rt.db, host, key, loc).catch(() => null),
+            forecast(rt.db, host, key, loc, 7).catch(() => null),
+            airQuality(rt.db, host, key, loc).catch(() => null),
+            alerts(rt.db, host, key, loc, alertTtlMs).catch(() => null),
+          ]);
+          if (cur === null && fc === null) {
+            logger.warn(`每日简报：${profileId}(${loc.city}) 天气与预报均失败，省略天气行`);
+          } else {
+            const today = fc?.find((d) => d.date === calendarToday) ?? fc?.[0];
+            const tips: string[] = [];
+            if (alertList !== null && alertList.length > 0) {
+              tips.push(`有${alertList.map(briefAlertText).join("、")}`);
+            }
+            if (today?.precipMm !== undefined && today.precipMm > 0) tips.push("带伞");
+            if (today !== undefined && today.tMax - today.tMin >= 10) tips.push("温差大");
+            if (air !== null && air.aqi > 150) tips.push("少出门");
+            notes.push(
+              weatherLine({
+                city: loc.city,
+                travel: place.travel,
+                text: today?.textDay ?? cur?.text ?? null,
+                tMin: today?.tMin ?? null,
+                tMax: today?.tMax ?? null,
+                aqiCategory: air?.category ?? null,
+                tips,
+              }),
+            );
+          }
+        } catch (e) {
+          logger.warn(`每日简报：${profileId} 天气获取失败，省略天气行: ${errorMessage(e)}`);
+        }
       }
-      const today = fc?.find((d) => d.date === calendarToday) ?? fc?.[0];
-      const tips: string[] = [];
-      if (alertList !== null && alertList.length > 0) {
-        tips.push(`有${alertList.map(briefAlertText).join("、")}`);
-      }
-      if (today?.precipMm !== undefined && today.precipMm > 0) tips.push("带伞");
-      if (today !== undefined && today.tMax - today.tMin >= 10) tips.push("温差大");
-      if (air !== null && air.aqi > 150) tips.push("少出门");
-      const notes: string[] = [
-        weatherLine({
-          city: loc.city,
-          travel: place.travel,
-          text: today?.textDay ?? cur?.text ?? null,
-          tMin: today?.tMin ?? null,
-          tMax: today?.tMax ?? null,
-          aqiCategory: air?.category ?? null,
-          tips,
-        }),
-      ];
       const agenda = agendaLineFor(rt.db, profileId, calendarToday, "📌 今天：");
       if (agenda !== null) notes.push(agenda);
       notes.push(...specialDayLineFor(rt.db, profileId, calendarToday));
@@ -312,11 +356,16 @@ export async function runDailyBrief(at?: DateTime): Promise<void> {
             holidayCountdownLine(rt.db, calendarToday));
       if (holiday !== null) notes.push(holiday);
 
+      if (notes.length === 0) {
+        logger.warn(`每日简报跳过 ${profileId}：所有内容均为空`);
+        return;
+      }
+
       await publishProfile(rt.db, rt.config, profileId, {
         kind: "weather.brief",
         title: "☀️ 早安",
         blocks: { notes },
-        dedupeKey: `brief:${profileId}:${loc.city}:${calendarToday}`,
+        dedupeKey: `brief:${profileId}:${cityKey}:${calendarToday}`,
       });
     },
   });
@@ -493,8 +542,8 @@ export async function runAlertWatch(): Promise<void> {
  */
 async function eveningBriefBlocks(
   db: DatabaseSync,
-  host: string,
-  key: string,
+  host: string | undefined,
+  key: string | undefined,
   defaultCity: string,
   profileId: string,
   today: string,
@@ -503,40 +552,43 @@ async function eveningBriefBlocks(
   periods?: ReturnType<typeof holidayPeriods>,
 ): Promise<NotifyBlock> {
   const notes: string[] = [];
-  try {
-    // 与早报同一解析口径：窗口内出行计划 > 已保存位置 > DEFAULT_CITY。
-    // 出行计划的生效判定同样用本次运行的业务日（补发跨午夜时按原定触发那天算）。
-    const place = await resolveProfilePlace(
-      db,
-      host,
-      key,
-      defaultCity,
-      profileId,
-      cityCache,
-      today,
-    );
-    const list = await forecast(db, host, key, place.loc, 7);
-    // 「第 2 天」按日期匹配而不是按下标取：上游跨零点/少返回一天时下标会错位；
-    // 匹配不到再退回下标 1（QWeather 首行固定是今天）。
-    const day = list.find((candidate) => candidate.date === tomorrow) ?? list[1];
-    if (day !== undefined) {
-      const tips: string[] = [];
-      if (day.precipMm !== undefined && day.precipMm > 0) tips.push("带伞");
-      if (day.tMax - day.tMin >= 10) tips.push("温差大");
-      notes.push(
-        weatherLine({
-          city: `明天 ${place.loc.city}`,
-          travel: place.travel,
-          text: day.textDay,
-          tMin: day.tMin,
-          tMax: day.tMax,
-          aqiCategory: null,
-          tips,
-        }),
+  if (host !== undefined && key !== undefined) {
+    try {
+      // 与早报同一解析口径：窗口内出行计划 > 已保存位置 > DEFAULT_CITY。
+      // 晚报播报的是「明天」的天气，因此出行计划是否生效按 tomorrow 判定：
+      // 明天出发时提前看目的地天气，今天刚返程则切回常驻城市天气。
+      const place = await resolveProfilePlace(
+        db,
+        host,
+        key,
+        defaultCity,
+        profileId,
+        cityCache,
+        tomorrow,
       );
+      const list = await forecast(db, host, key, place.loc, 7);
+      // 「第 2 天」按日期匹配而不是按下标取：上游跨零点/少返回一天时下标会错位；
+      // 匹配不到再退回下标 1（QWeather 首行固定是今天）。
+      const day = list.find((candidate) => candidate.date === tomorrow) ?? list[1];
+      if (day !== undefined) {
+        const tips: string[] = [];
+        if (day.precipMm !== undefined && day.precipMm > 0) tips.push("带伞");
+        if (day.tMax - day.tMin >= 10) tips.push("温差大");
+        notes.push(
+          weatherLine({
+            city: `明天 ${place.loc.city}`,
+            travel: place.travel,
+            text: day.textDay,
+            tMin: day.tMin,
+            tMax: day.tMax,
+            aqiCategory: null,
+            tips,
+          }),
+        );
+      }
+    } catch (e) {
+      logger.warn(`晚报：明日天气获取失败（${profileId}），省略该行: ${errorMessage(e)}`);
     }
-  } catch (e) {
-    logger.warn(`晚报：明日天气获取失败（${profileId}），省略该行: ${errorMessage(e)}`);
   }
   const agenda = agendaLineFor(db, profileId, tomorrow, "📌 明天：");
   if (agenda !== null) notes.push(agenda);
@@ -580,10 +632,12 @@ function todaySpendingLine(db: DatabaseSync, profileId: string, today: string): 
  * `evening:<profile>:<后天>` 会与当天 21:00 的正常运行同键，把当晚的晚报静默吞掉。
  */
 export async function runEveningBrief(at?: DateTime): Promise<void> {
-  await forEachProfilePlace({
-    skipLog: "晚报跳过：未配置 QWeather",
+  await forEachProfile({
     failLog: (profileId, e) => logger.error(`晚报失败 ${profileId}: ${errorMessage(e)}`),
     prepare: (rt) => {
+      if (rt.config.qweatherHost === undefined || rt.config.qweatherKey === undefined) {
+        logger.warn("晚报：未配置 QWeather，将省略天气行");
+      }
       const today = (at ?? now()).setZone(TZ).toISODate() ?? todayIso();
       const tomorrow = addDays(today, 1);
       if (tomorrow === null) {

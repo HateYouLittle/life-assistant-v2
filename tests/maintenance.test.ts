@@ -307,6 +307,41 @@ describe("doctor 自检", () => {
     }
   });
 
+  it("--network：10–11 月次年节假日数据未公布（全源 404）报 warn 而不是 fail（P0-9）", async (t) => {
+    t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-10-15T10:00:00+08:00") });
+    const env = makeTestEnv();
+    const original = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : String(input);
+      if (url.includes("/2026.json")) {
+        return {
+          ok: true,
+          status: 200,
+          body: null,
+          json: async () => ({ year: 2026, days: [] }),
+        } as unknown as Response;
+      }
+      return {
+        ok: false,
+        status: 404,
+        body: null,
+        text: async () => "not found",
+        json: async () => ({}),
+      } as unknown as Response;
+    }) as typeof fetch;
+    try {
+      const report = await runDoctor({ DATA_DIR: env.dir, LOG_LEVEL: "error" }, { network: true });
+      const cur = report.checks.find((c) => c.name === "网络：节假日数据源 2026");
+      const next = report.checks.find((c) => c.name === "网络：节假日数据源 2027");
+      assert.equal(cur?.level, "ok", JSON.stringify(report.checks));
+      assert.equal(next?.level, "warn", "次年 404 尚未公布应为 warn 而不是 fail");
+      assert.equal(report.failed, 0, "次年未公布不应让 doctor --network 退出码变红");
+    } finally {
+      globalThis.fetch = original;
+      cleanupTestEnv(env);
+    }
+  });
+
   it("JWT 私钥不可用：doctor 阶段就能发现（而不是等首次天气请求）", async () => {
     const env = makeTestEnv();
     try {

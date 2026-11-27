@@ -131,7 +131,7 @@ function seedDelivery(
       over.confirmed ?? 1,
       over.transport ?? 1,
       over.generation ?? 3,
-      over.requestStartedAt ?? now,
+      over.requestStartedAt === undefined ? now : over.requestStartedAt,
       over.nextAt ?? now,
       over.lastError ?? "boom",
       over.deterministicReject ?? 0,
@@ -550,6 +550,68 @@ describe("notify retry", () => {
       // history 立刻能看到最终状态
       const history = payload<HistoryPayload>(tool(env, { action: "history" }));
       assert.equal(history.记录[0]?.投递?.状态, "sent");
+    } finally {
+      cleanupTestEnv(env);
+    }
+  });
+
+  it("P0-4：确定性拒绝手动 retry 清空 request_id 启用新世代；不确定投递保留原 request_id", () => {
+    const env = makeTestEnv();
+    try {
+      const n = seedNotification(env, { id: "n-reqid" });
+      // 1) 4xx 确定性拒绝：markTerminalFallback 真实终态为 request_started_at = NULL, transport = 0, deterministic_reject = 1
+      seedDelivery(env, {
+        notificationId: n,
+        id: "d-4xx",
+        status: "fallback",
+        attempts: 1,
+        confirmed: 0,
+        transport: 0,
+        generation: 0,
+        requestStartedAt: null,
+        deterministicReject: 1,
+        lastError: "HTTP 400",
+      });
+      env.db.prepare("UPDATE deliveries SET request_id = 'old-4xx-id:a0' WHERE id = 'd-4xx'").run();
+
+      // 2) 传输不确定失败：transport_failures > 0 且 request_started_at 非空
+      seedDelivery(env, {
+        notificationId: n,
+        id: "d-uncertain",
+        status: "fallback",
+        generation: 0,
+        confirmed: 0,
+        transport: 2,
+        requestStartedAt: at(500),
+        lastError: "transport: timeout",
+      });
+      env.db
+        .prepare(
+          "UPDATE deliveries SET request_id = 'keep-uncertain-id:a0' WHERE id = 'd-uncertain'",
+        )
+        .run();
+
+      const result = tool(env, { action: "retry", notification_id: n });
+      cancelPendingDrain();
+      assert.equal(result.isError, undefined, errorText(result));
+
+      const reqIdOf = (id: string) =>
+        env.db.prepare("SELECT request_id, generation FROM deliveries WHERE id = ?").get(id) as {
+          request_id: string | null;
+          generation: number;
+        };
+      assert.equal(
+        reqIdOf("d-4xx").request_id,
+        null,
+        "4xx 确定性拒绝手动重试必须清空旧 request_id，让新 generation 生效",
+      );
+      assert.equal(reqIdOf("d-4xx").generation, 1);
+      assert.equal(
+        reqIdOf("d-uncertain").request_id,
+        "keep-uncertain-id:a0",
+        "传输不确定失败手动重试必须保留原 request_id 以防对端重复投递",
+      );
+      assert.equal(reqIdOf("d-uncertain").generation, 1);
     } finally {
       cleanupTestEnv(env);
     }

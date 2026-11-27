@@ -391,6 +391,7 @@ function expenseAdd(args: Record<string, unknown>, ctx: ToolContext): ToolResult
       金额: `¥${centsToYuan(entry.amount_cents)}`,
       分类: entry.category,
       日期: entry.spent_on,
+      备注: entry.note,
       记账人: entry.created_by_profile,
     },
     ...(result.reused ? { 已存在: true } : {}),

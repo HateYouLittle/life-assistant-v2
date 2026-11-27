@@ -5,7 +5,7 @@ import { importYear } from "../src/core/holiday.js";
 import { setPushRoute } from "../src/core/notify.js";
 import { allJobs } from "../src/core/registry.js";
 import { ensureProfile, setSetting } from "../src/core/settings.js";
-import { runEveningBrief } from "../src/modules/weather/index.js";
+import { runDailyBrief, runEveningBrief } from "../src/modules/weather/index.js";
 import { TZ, localToInstant, todayIso } from "../src/time.js";
 import {
   cleanupTestEnv,
@@ -438,6 +438,37 @@ describe("weather evening_brief：去重、过期与降级", () => {
         },
       );
       assert.equal(eveningRows(env).length, 0, "内容全空时不该发空白晚报通知");
+    } finally {
+      cleanupTestEnv(env);
+    }
+  });
+
+  it("未配置 QWeather 但有日程时：早报与晚报省略天气行、仍发布日程且零请求（P0-8）", async () => {
+    const env = makeTestEnv({});
+    try {
+      const today = todayIso();
+      const tomorrow = dayOffset(1);
+      seedItem(env, { title: "今日体检", date: today, time: "09:00" });
+      seedItem(env, { title: "明日开会", date: tomorrow, time: "10:00" });
+      const { calls } = await withMockFetch(
+        () => {
+          throw new Error("未配置 QWeather 时不应发起任何请求");
+        },
+        async () => {
+          await runDailyBrief();
+          await runEveningBrief();
+        },
+      );
+      assert.equal(calls.length, 0);
+      const morning = env.db
+        .prepare("SELECT body_md FROM notifications WHERE kind = 'weather.brief'")
+        .get() as { body_md: string } | undefined;
+      assert.ok(morning !== undefined, "未配置 QWeather 时有今日日程仍应发早报");
+      assert.match(morning.body_md, /📌 今天：09:00 今日体检/);
+
+      const evening = eveningRows(env);
+      assert.equal(evening.length, 1, "未配置 QWeather 时有明日日程仍应发晚报");
+      assert.equal(evening[0]?.body_md, "📌 明天：10:00 明日开会");
     } finally {
       cleanupTestEnv(env);
     }

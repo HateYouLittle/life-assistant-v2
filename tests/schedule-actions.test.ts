@@ -826,7 +826,7 @@ describe("schedule H5/H7/H9/3.2.12 回归", () => {
     }
   });
 
-  it("H7：snooze 取消同一事件下仍在 pending 的 :resend / #esc:* 派生行", async (t) => {
+  it("H7：snooze 清理旧 pending :resend，且推迟后的主提醒触发时按新时刻重新派生", async (t) => {
     freeze(t, `${D}T08:00:00+08:00`);
     const env = makeTestEnv();
     try {
@@ -852,9 +852,83 @@ describe("schedule H5/H7/H9/3.2.12 回归", () => {
       assert.notEqual(snoozed.isError, true);
       assert.equal(
         occurrenceStatus(env, id, `${D}T09:00#0:resend`),
-        "cancelled",
-        "snooze 后旧 :resend 行应作废，不能在原 09:30 提前打扰",
+        undefined,
+        "snooze 后旧 pending :resend 应被删除（不在原 09:30 提前打扰，也不留 cancelled 墓碑）",
       );
+
+      // 09:30 不应再提前推送强提醒
+      const at0930 = await fireDue(env.db, envServices(env), T(`${D}T09:30:10+08:00`));
+      assert.equal(at0930, 0);
+
+      // 11:00 推迟后的主提醒触发，并按 11:00+30m = 11:30 重新派生 :resend
+      const at1100 = await fireDue(env.db, envServices(env), T(`${D}T11:00:10+08:00`));
+      assert.equal(at1100, 1);
+      assert.equal(occurrenceStatus(env, id, `${D}T09:00#0:resend`), "pending");
+
+      // 11:05 不能因仍按旧 event_at(09:00) 计算而立刻连发
+      const at1105 = await fireDue(env.db, envServices(env), T(`${D}T11:05:10+08:00`));
+      assert.equal(at1105, 0, "重派生的 :resend 必须以 snooze 后的 11:00 为基准，不能立刻触发");
+
+      // 11:30 准时触发强提醒
+      const at1130 = await fireDue(env.db, envServices(env), T(`${D}T11:30:10+08:00`));
+      assert.equal(at1130, 1);
+      assert.equal(occurrenceStatus(env, id, `${D}T09:00#0:resend`), "notified");
+    } finally {
+      cleanupTestEnv(env);
+    }
+  });
+
+  it("snooze 不杀死循环待办 20:00 晚间追提醒与逾期升级链 #esc:*", async (t) => {
+    freeze(t, `${D}T08:00:00+08:00`);
+    const env = makeTestEnv();
+    try {
+      // 1) 循环待办（无 resend_minutes）：09:00 触发 → snooze 到 11:00 → 20:00 晚间追提醒仍恢复
+      const daily = payload<{ 已创建: { id: string } }>(
+        tool(env, {
+          action: "add",
+          title: "吃维生素",
+          date: D,
+          time: "09:00",
+          recurrence: { freq: "daily", interval: 1 },
+        }),
+      );
+      const dailyId = daily.已创建.id;
+      await fireDue(env.db, envServices(env), T(`${D}T09:00:10+08:00`));
+      assert.equal(occurrenceStatus(env, dailyId, `${D}T09:00#0:resend`), "pending");
+
+      tool(env, { action: "snooze", id: dailyId, occurrence_key: `${D}T09:00#0`, minutes: 120 });
+      assert.equal(occurrenceStatus(env, dailyId, `${D}T09:00#0:resend`), undefined);
+
+      await fireDue(env.db, envServices(env), T(`${D}T11:00:10+08:00`));
+      assert.equal(
+        occurrenceStatus(env, dailyId, `${D}T09:00#0:resend`),
+        "pending",
+        "11:00 触发后必须重新派生 20:00 晚间追提醒",
+      );
+      assert.equal(await fireDue(env.db, envServices(env), T(`${D}T20:00:10+08:00`)), 1);
+
+      // 2) 截止升级链：09:00 触发派生 #esc:1 → snooze 到 11:00 → 11:00 后按新基准派生 #esc:1(11:30)
+      const deadline = payload<{ 已创建: { id: string } }>(
+        tool(env, {
+          action: "add",
+          title: "交材料",
+          date: D,
+          time: "09:00",
+          escalation: [0, 30, 120],
+        }),
+      );
+      const dlId = deadline.已创建.id;
+      await fireDue(env.db, envServices(env), T(`${D}T09:00:10+08:00`));
+      assert.equal(occurrenceStatus(env, dlId, `${D}T09:00#0#esc:1`), "pending");
+
+      tool(env, { action: "snooze", id: dlId, occurrence_key: `${D}T09:00#0`, minutes: 120 });
+      assert.equal(occurrenceStatus(env, dlId, `${D}T09:00#0#esc:1`), undefined);
+
+      await fireDue(env.db, envServices(env), T(`${D}T11:00:10+08:00`));
+      assert.equal(occurrenceStatus(env, dlId, `${D}T09:00#0#esc:1`), "pending");
+      assert.equal(await fireDue(env.db, envServices(env), T(`${D}T11:05:10+08:00`)), 0);
+      assert.equal(await fireDue(env.db, envServices(env), T(`${D}T11:30:10+08:00`)), 1);
+      assert.equal(occurrenceStatus(env, dlId, `${D}T09:00#0#esc:2`), "pending");
     } finally {
       cleanupTestEnv(env);
     }
