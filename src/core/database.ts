@@ -540,7 +540,33 @@ export function getSchemaVersion(db: DatabaseSync): number {
   return row === undefined ? 0 : Number(row.value);
 }
 
+let savepointSeq = 0;
+
+/**
+ * 写事务：最外层用 `BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK`；
+ * 已在事务中时自动降级为 `SAVEPOINT` / `RELEASE SAVEPOINT` / `ROLLBACK TO SAVEPOINT`，
+ * 允许跨模块写操作（如周期账同时写 `schedules` 与 `recurring_bills`）安全组合为单个原子事务。
+ */
 export function withTransaction<T>(db: DatabaseSync, fn: () => T): T {
+  if (db.isTransaction) {
+    const sp = `sp_${++savepointSeq}`;
+    db.exec(`SAVEPOINT ${sp}`);
+    try {
+      const result = fn();
+      db.exec(`RELEASE SAVEPOINT ${sp}`);
+      return result;
+    } catch (e) {
+      if (db.isTransaction) {
+        try {
+          db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+          db.exec(`RELEASE SAVEPOINT ${sp}`);
+        } catch {
+          /* ignore */
+        }
+      }
+      throw e;
+    }
+  }
   db.exec("BEGIN IMMEDIATE");
   try {
     const result = fn();

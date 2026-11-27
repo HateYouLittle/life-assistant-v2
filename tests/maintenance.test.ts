@@ -14,7 +14,7 @@ import { allJobs } from "../src/core/registry.js";
 import { retentionPreview, runRetention } from "../src/core/retention.js";
 import { runDoctor } from "../src/doctor.js";
 import { registerAllModules } from "../src/modules/index.js";
-import { createStatusApp } from "../src/server/status.js";
+import { createOpsApp } from "../src/server/ops.js";
 import { now, todayIso } from "../src/time.js";
 import { cleanupTestEnv, makeTestEnv, type TestEnv, v1Current } from "./helpers.js";
 
@@ -171,17 +171,17 @@ describe("保留策略", () => {
 });
 
 describe("/healthz", () => {
-  it("存活探针无需凭据，返回 ok 与版本；不影响 / 与 /api/*", async () => {
+  it("存活探针无需凭据，返回 ok 与版本；不影响受鉴权的运维接口", async () => {
     const env = makeTestEnv({ WEB_API_TOKEN: "t".repeat(32), HOST: "0.0.0.0" });
     try {
-      const app = createStatusApp(env.config, env.db);
+      const app = createOpsApp(env.config, env.db);
       const health = await app.request("/healthz");
       assert.equal(health.status, 200);
       const body = (await health.json()) as { ok: boolean; version: string; uptime_s: number };
       assert.equal(body.ok, true);
       assert.equal(typeof body.version, "string");
       assert.ok(body.uptime_s >= 0);
-      assert.equal((await app.request("/api/status")).status, 401, "健康检查不该放宽数据接口");
+      assert.equal((await app.request("/api/jobs")).status, 401, "健康检查不该放宽运维接口");
     } finally {
       cleanupTestEnv(env);
     }

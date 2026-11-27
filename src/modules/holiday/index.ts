@@ -259,16 +259,18 @@ function isWorkdayAction(args: Record<string, unknown>, ctx: ToolContext): ToolR
   return ok(`${date}：未知（${missingYears.join("/")} 年节假日数据未就绪，不猜测）`);
 }
 
-/** 分发（P2-20）：`action` 是规范名，`view` 是兼容别名；必填项集中校验，格式校验留在各分支。 */
+/** 分发：`action` 是规范名，`view` 是兼容别名；必填项与字段白名单集中校验，格式校验留在各分支。 */
 const holidayDispatch = defineActionTool({
   viewAlias: true,
   actions: {
-    next: { handler: nextAction },
+    next: { fields: [], handler: nextAction },
     month: {
+      fields: ["month"],
       requires: [{ field: "month", message: "month 需为 YYYY-MM 格式" }],
       handler: monthAction,
     },
     is_workday: {
+      fields: ["date"],
       requires: [{ field: "date", message: "date 需为 YYYY-MM-DD 格式" }],
       handler: isWorkdayAction,
     },

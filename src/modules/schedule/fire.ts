@@ -150,25 +150,93 @@ export function expireStaleRecurringTodos(db: DatabaseSync, at: DateTime = now()
 }
 
 /**
- * 一次性待办过了当天仍未处理、且已没有任何待发提醒时，置 `cancelled`（作废）。
+ * 一次性待办过期与次日跟进：
+ * - 当日未标记完成时，次日（D+1）保留 active，并在 09:00 主动推送询问是否做完了；
+ * - 过了次日（D+2 起）仍未处理且已无待发提醒，置 `cancelled`（作废）避免活跃列表堆积死行。
+ */
+
+/** 一次性待办次日跟进询问的触发小时（本地 09:00） */
+export const ONCE_FOLLOWUP_HOUR = 9;
+/** 次日跟进询问落库的派生 key 后缀，既防重又让 complete {recent:true} 可直接命中 */
+export const ONCE_FOLLOWUP_SUFFIX = ":followup";
+
+/**
+ * 一次性待办次日主动询问：昨天的公历一次性待办（无循环、无 escalation）仍处于 active，
+ * 没有待发提醒（未 snooze）也未完成，且今天已到 09:00 后，主动推送一次「昨天「XXX」做完了吗？」。
  *
- * 它与「循环待办过了当天就作废」是同一口径的一体两面：循环待办作废的是**那一次发生**
- * （系列还有下一次），一次性待办作废的是**整条日程**（它没有下一次）。不收敛的话，
- * 这些行会永远停在 active、不再产出任何提醒，只能靠 `doctor --live` 的 warn 提醒用户
- * 手工收尾 —— 真实库里一周就积了 2 条，其中一条用户干脆又建了条新的来绕行。
- *
+ * 推送后落一条 status='notified'、due_at=at 的 `<start_date>T<time>#0:followup` occurrence：
+ * - 同日不会重复推送（既防重也支持单测 mock services）；
+ * - 用户直接回复「做完了」时，`schedule complete {recent:true}` 能立刻按今天已推送命中并结单。
+ */
+export async function followupYesterdayOnceTodos(
+  db: DatabaseSync,
+  services: Services,
+  at: DateTime = now(),
+): Promise<number> {
+  const local = at.setZone(TZ);
+  if (local.hour < ONCE_FOLLOWUP_HOUR) return 0;
+  const today = local.toISODate() as string;
+  const yesterday = local.minus({ days: 1 }).toISODate() as string;
+  const rows = db
+    .prepare(
+      `SELECT * FROM schedules s
+       WHERE s.status = 'active' AND s.kind = 'todo' AND s.calendar = 'solar'
+         AND s.recurrence_json IS NULL AND s.escalation_json IS NULL
+         AND s.start_date = ?
+         AND NOT EXISTS (
+           SELECT 1 FROM occurrences o WHERE o.schedule_id = s.id AND o.status IN ('pending', 'done')
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM occurrences o
+           WHERE o.schedule_id = s.id AND substr(o.occurrence_key, -length(?)) = ?
+         )
+       ORDER BY s.time, s.id`,
+    )
+    .all(yesterday, ONCE_FOLLOWUP_SUFFIX, ONCE_FOLLOWUP_SUFFIX) as unknown as ScheduleRow[];
+  let sent = 0;
+  const dueAt = at.toUTC().toISO() ?? nowIso();
+  for (const row of rows) {
+    try {
+      const notes = [
+        `原定时间：${yesterday} ${row.all_day === 1 ? "全天" : row.time}`,
+        ...(row.note !== null && row.note !== "" ? [`备注：${row.note}`] : []),
+        "做完了直接回复「做完了」，需要改期或取消直接告诉我（今天未处理将在次日自动作废）",
+      ];
+      await services.publishProfile(row.profile_id, {
+        kind: "schedule.reminder",
+        title: `昨天「${row.title}」做完了吗？`,
+        blocks: { notes },
+        dedupeKey: `sched:${row.id}:followup:${today}`,
+      });
+      const eventAt = localToInstant(yesterday, row.time);
+      db.prepare(
+        `INSERT OR IGNORE INTO occurrences (schedule_id, occurrence_key, event_at, due_at, status)
+         VALUES (?, ?, ?, ?, 'notified')`,
+      ).run(row.id, `${yesterday}T${row.time}#0${ONCE_FOLLOWUP_SUFFIX}`, eventAt, dueAt);
+      sent += 1;
+    } catch (e) {
+      logger.warn(`一次性待办次日询问失败（${row.id}）: ${errorMessage(e)}`);
+    }
+  }
+  return sent;
+}
+
+/**
  * 为什么是 cancelled 而不是 done：`done` 表示「用户完成了」，这里只是「过期没做」；
  * `update` 明确拦住「已完成的待办不能重新激活」，置 done 会让用户再也捡不回来。
  * cancelled 是软删态：`list {status:"cancelled"}` 仍查得到，改日期 + 置 active 可复活
  * （P2-3 守卫会要求先把日期改到今天或以后），保留策略 180 天后按「已取消日程」清理。
  *
+ * 次日宽限：昨天（D+1）整天保留 active 供次日 09:00 主动询问与用户回执完成；
+ * 过了次日仍未处理（start_date < yesterday，即 D+2 起）且无 pending 才自动作废。
+ *
  * 不碰：还有 pending 行（含 snooze 到明天、延后到期的提醒 —— 用户明确说过还要提醒）；
  * 设了 escalation 的截止型（设计上持续加压到 complete）；非 todo（生日/纪念日无完成语义）；
- * 农历一次性（start_date 为 NULL，过期日无从判定）；今天及以后的一次性待办。
+ * 农历一次性（start_date 为 NULL，过期日无从判定）；昨天、今天及以后的一次性待办。
  * 返回作废的行数。
  */
 export function expireStaleOnceTodos(db: DatabaseSync, at: DateTime = now()): number {
-  const today = at.setZone(TZ).toISODate() as string;
+  const yesterday = at.setZone(TZ).minus({ days: 1 }).toISODate() as string;
   const rows = db
     .prepare(
       `SELECT s.id AS id, s.title AS title FROM schedules s
@@ -180,7 +248,7 @@ export function expireStaleOnceTodos(db: DatabaseSync, at: DateTime = now()): nu
          )
        ORDER BY s.start_date, s.id`,
     )
-    .all(today) as { id: string; title: string }[];
+    .all(yesterday) as { id: string; title: string }[];
   if (rows.length === 0) return 0;
   const ts = nowIso();
   const update = db.prepare(
@@ -197,7 +265,7 @@ export function expireStaleOnceTodos(db: DatabaseSync, at: DateTime = now()): nu
       .map((r) => `「${r.title}」`)
       .join("、");
     logger.info(
-      `一次性待办过期作废 ${closed.length} 条（过了当天仍未处理、已无待发提醒）: ${shown}${
+      `一次性待办过期作废 ${closed.length} 条（过了次日跟进仍未处理、已无待发提醒）: ${shown}${
         closed.length > 5 ? " 等" : ""
       }`,
     );
@@ -652,6 +720,7 @@ export async function tickSchedules(
   catchupSweep(db);
   const expired = expireStaleRecurringTodos(db, at);
   if (expired > 0) logger.info(`循环待办过期作废 ${expired} 条（前一天及更早未完成的发生）`);
+  await followupYesterdayOnceTodos(db, services, at);
   expireStaleOnceTodos(db, at);
   await fireDue(db, services, at);
   const active = db

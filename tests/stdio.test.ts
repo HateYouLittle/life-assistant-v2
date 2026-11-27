@@ -322,4 +322,118 @@ describe("stdio 兼容壳", () => {
       child.kill();
     }
   });
+
+  it("纯客户端启动不依赖 DATA_DIR 与服务端环境变量（P1-6）", async () => {
+    await withServer(
+      (_req, res, body) => {
+        const parsed = JSON.parse(body) as { id: number };
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: parsed.id, result: { ok: true } }));
+      },
+      async (port) => {
+        const shimPath = fileURLToPath(new URL("../src/stdio.ts", import.meta.url));
+        const cleanEnv = { ...process.env };
+        delete cleanEnv.DATA_DIR;
+        delete cleanEnv.QWEATHER_KEY;
+        const child = spawn(process.execPath, ["--import", "tsx", shimPath], {
+          env: {
+            ...cleanEnv,
+            HERMES_PROFILE: "default",
+            MCP_DAEMON_URL: `http://127.0.0.1:${port}`,
+          },
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        try {
+          const promise = waitForLine(child);
+          child.stdin?.write(`${JSON.stringify({ jsonrpc: "2.0", id: 21, method: "ping" })}\n`);
+          const response = JSON.parse(await promise) as { id: number; result?: { ok: boolean } };
+          assert.equal(response.id, 21);
+          assert.equal(response.result?.ok, true);
+        } finally {
+          child.kill();
+        }
+      },
+    );
+  });
+
+  it("兼容 CRLF 的 SSE 响应并在 404 重建会话时复放客户端 initialize 协议版本（P1-6）", async () => {
+    let reinitProtocolVersion: string | undefined;
+    let initCount = 0;
+    await withServer(
+      (req, res, body) => {
+        const parsed = JSON.parse(body) as {
+          id?: unknown;
+          method?: string;
+          params?: { protocolVersion?: string };
+        };
+        if (parsed.method === "initialize") {
+          initCount += 1;
+          if (initCount === 2) reinitProtocolVersion = parsed.params?.protocolVersion;
+          res.writeHead(200, {
+            "Content-Type": "text/event-stream",
+            "mcp-session-id": `sess-${initCount}`,
+          });
+          // 使用 CRLF 换行与注释行
+          const payload = JSON.stringify({ jsonrpc: "2.0", id: parsed.id, result: { ok: true } });
+          res.end(`: keepalive\r\nevent: message\r\ndata: ${payload}\r\n\r\n`);
+          return;
+        }
+        if (parsed.method === "notifications/initialized") {
+          res.writeHead(202);
+          res.end();
+          return;
+        }
+        if (req.headers["mcp-session-id"] === "sess-1") {
+          res.writeHead(404, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              error: { code: -32001, message: "Session not found" },
+              id: null,
+            }),
+          );
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: parsed.id, result: { ok: true } }));
+      },
+      async (port) => {
+        const child = spawnShim(port);
+        try {
+          const initLine = waitForLine(child);
+          child.stdin?.write(
+            `${JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "initialize",
+              params: {
+                protocolVersion: "2025-03-26",
+                capabilities: { tools: {} },
+                clientInfo: { name: "test-client", version: "2.0" },
+              },
+            })}\n`,
+          );
+          assert.equal(
+            (JSON.parse(await initLine) as { result?: { ok: boolean } }).result?.ok,
+            true,
+          );
+
+          const callLine = waitForLine(child);
+          child.stdin?.write(
+            `${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" })}\n`,
+          );
+          const resp = JSON.parse(await callLine) as { id: number; result?: { ok: boolean } };
+          assert.equal(resp.id, 2);
+          assert.equal(resp.result?.ok, true);
+          assert.equal(
+            reinitProtocolVersion,
+            "2025-03-26",
+            "重连时必须复放客户端首次协商的 protocolVersion，而不是硬编码降级",
+          );
+        } finally {
+          child.kill();
+        }
+      },
+    );
+  });
 });

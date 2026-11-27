@@ -10,22 +10,15 @@ import {
   expenseCsv,
   expenseCsvFilename,
 } from "../src/modules/bookkeeping/service.js";
-import { statusPage } from "../src/server/page.js";
-import { createStatusApp } from "../src/server/status.js";
 import { TZ, todayIso } from "../src/time.js";
 import { cleanupTestEnv, makeTestEnv, type TestEnv } from "./helpers.js";
 
 /**
- * CSV 导出回归：RFC 4180 转义 / UTF-8 BOM / 月份过滤 / 家庭账本口径
- * （看板不泄露个人账本）/ 401 / MCP export 输出与 2000 行截断。
+ * CSV 导出回归：RFC 4180 转义 / UTF-8 BOM / 月份过滤 / 账本隔离 / MCP export 输出与 2000 行截断。
  */
 
 const CURRENT_YM = todayIso().slice(0, 7);
 const PREV_YM = DateTime.now().setZone(TZ).minus({ months: 1 }).toFormat("yyyy-MM");
-
-function app(env: TestEnv) {
-  return createStatusApp(env.config, env.db);
-}
 
 function tools(env: TestEnv, profileId = "default") {
   const ctx = {
@@ -220,103 +213,6 @@ describe("CSV 构建：service.expenseCsv", () => {
   });
 });
 
-describe("GET /api/expenses.csv", () => {
-  it("沿用 /api/* 鉴权：未授权 401；Bearer/?token= 放行", async () => {
-    const token = "t".repeat(32);
-    const env = makeTestEnv({ WEB_API_TOKEN: token, HOST: "0.0.0.0" });
-    try {
-      const a = app(env);
-      assert.equal((await a.request("/api/expenses.csv")).status, 401);
-      const bearer = await a.request("/api/expenses.csv", {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      assert.equal(bearer.status, 200);
-      assert.equal((await a.request(`/api/expenses.csv?token=${token}`)).status, 200);
-    } finally {
-      cleanupTestEnv(env);
-    }
-  });
-
-  it("附件头/CSV 类型/no-store；只导家庭账本；month 过滤与非法月回退当月", async () => {
-    const env = makeTestEnv();
-    try {
-      const family = createLedger(env.db, "家庭账本");
-      const personal = createLedger(env.db, "私房账本", "default");
-      insertExpense(env, {
-        id: "cur-family",
-        ledgerId: family.id,
-        amountCents: 1234,
-        category: "餐饮",
-        note: "本月家庭",
-        spentOn: `${CURRENT_YM}-05`,
-      });
-      insertExpense(env, {
-        id: "prev-family",
-        ledgerId: family.id,
-        amountCents: 5678,
-        category: "交通",
-        note: "上月家庭",
-        spentOn: `${PREV_YM}-15`,
-      });
-      insertExpense(env, {
-        id: "cur-personal",
-        ledgerId: personal.id,
-        amountCents: 9999,
-        note: "个人私房消费",
-        spentOn: `${CURRENT_YM}-06`,
-      });
-      const a = app(env);
-
-      const current = await a.request("/api/expenses.csv");
-      assert.equal(current.status, 200);
-      assert.match(current.headers.get("content-type") ?? "", /^text\/csv;\s*charset=utf-8/);
-      assert.equal(current.headers.get("cache-control"), "no-store", "个人数据不得进缓存");
-      assert.match(
-        current.headers.get("content-disposition") ?? "",
-        new RegExp(`^attachment; filename="expenses-${CURRENT_YM}\\.csv"$`),
-        "附件下载且文件名含月份",
-      );
-      const currentBytes = new Uint8Array(await current.arrayBuffer());
-      assert.deepEqual(
-        [...currentBytes.slice(0, 3)],
-        [0xef, 0xbb, 0xbf],
-        "响应字节必须以 UTF-8 BOM 开头（Excel 识别编码靠它；Response.text() 会自动吃掉 BOM，故看原始字节）",
-      );
-      const currentCsv = new TextDecoder("utf-8", { ignoreBOM: true }).decode(currentBytes);
-      assert.ok(currentCsv.startsWith("\uFEFF"));
-      assert.match(currentCsv, /日期,账本,分类,金额\(元\),备注,记账人/);
-      assert.match(currentCsv, /本月家庭/);
-      assert.match(currentCsv, /12\.34/);
-      assert.doesNotMatch(currentCsv, /上月家庭|56\.78/, "邻月不得混入当月导出");
-      assert.doesNotMatch(
-        currentCsv,
-        /私房账本|个人私房消费|99\.99/,
-        "个人账本不得出现在看板 CSV（共享 token 下会泄露）",
-      );
-
-      const prev = await a.request(`/api/expenses.csv?month=${PREV_YM}`);
-      assert.match(prev.headers.get("content-disposition") ?? "", new RegExp(PREV_YM));
-      const prevCsv = await prev.text();
-      assert.match(prevCsv, /上月家庭/);
-      assert.match(prevCsv, /56\.78/);
-      assert.doesNotMatch(prevCsv, /本月家庭|12\.34/);
-
-      const invalid = await a.request("/api/expenses.csv?month=2026-13");
-      assert.equal(invalid.status, 200);
-      assert.match(
-        invalid.headers.get("content-disposition") ?? "",
-        new RegExp(`expenses-${CURRENT_YM}\\.csv`),
-        "非法月份按 normalizeMonth 口径回退当月",
-      );
-      const invalidCsv = await invalid.text();
-      assert.match(invalidCsv, /本月家庭/);
-      assert.doesNotMatch(invalidCsv, /上月家庭/);
-    } finally {
-      cleanupTestEnv(env);
-    }
-  });
-});
-
 describe("MCP expense action=export", () => {
   it("返回账本/月份/行数/文件名/CSV；默认当月，month 可指定", () => {
     const env = makeTestEnv();
@@ -465,33 +361,12 @@ describe("MCP expense action=export", () => {
       assert.match(exported.说明 ?? "", /缩小查询范围/);
       assert.equal(csvLines(exported.CSV).length, EXPENSE_CSV_MAX_ROWS + 1, "表头 + 2000 行");
 
-      // HTTP 导出按月且不走 2000 行上限：同一份数据应全量（不静默截断看板数据）
-      const httpCsv = expenseCsv(env.db, { month: CURRENT_YM });
-      assert.equal(httpCsv.rows, total);
-      assert.equal(httpCsv.truncated, false);
+      // 按月导出不传 limit 时返回全量
+      const fullCsv = expenseCsv(env.db, { month: CURRENT_YM });
+      assert.equal(fullCsv.rows, total);
+      assert.equal(fullCsv.truncated, false);
     } finally {
       cleanupTestEnv(env);
     }
-  });
-});
-
-describe("看板「导出 CSV」按钮（静态断言）", () => {
-  it("月份导航含导出按钮；走带 Authorization 的 fetch + Blob 下载；无内联事件、token 不进 URL", () => {
-    const html = statusPage("2.0.0");
-    assert.match(html, /data-export="' \+ expMonth \+ '"/, "导出按钮跟随当前所选月份");
-    assert.match(html, /导出 CSV/);
-    assert.match(
-      html,
-      /fetch\('\/api\/expenses\.csv\?month=' \+ encodeURIComponent\(month\)/,
-      "导出请求按月拼 URL",
-    );
-    assert.match(html, /Authorization: 'Bearer ' \+ token/, "凭据只走 Authorization 头");
-    assert.doesNotMatch(html, /expenses\.csv\?month=[^\n'"`]*token=/, "token 不得拼进 URL");
-    assert.match(html, /URL\.createObjectURL/, "用 Blob objectURL 触发下载");
-    assert.match(html, /a\.download = 'expenses-' \+ month \+ '\.csv'/);
-    assert.match(html, /URL\.revokeObjectURL/, "下载后释放 objectURL");
-    assert.match(html, /querySelectorAll\('\[data-export\]'\)/);
-    assert.match(html, /addEventListener\('click'/, "CSP 下不能用内联 onclick");
-    assert.doesNotMatch(html, /onclick=/, "页面不得引入内联事件处理器");
   });
 });

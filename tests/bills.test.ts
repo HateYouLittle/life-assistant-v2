@@ -6,7 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { TZ } from "../src/time.js";
 import { runtime, type ToolContext } from "../src/core/registry.js";
 import { getSchemaVersion, openDatabase, SCHEMA_VERSION } from "../src/core/database.js";
-import { createLedger } from "../src/modules/bookkeeping/service.js";
+import { changeCategoryAlias, createLedger } from "../src/modules/bookkeeping/service.js";
 import { billTool } from "../src/modules/bills/index.js";
 import { scheduleTool } from "../src/modules/schedule/index.js";
 import { tickSchedules } from "../src/modules/schedule/service.js";
@@ -457,6 +457,192 @@ describe("bill 周期账", () => {
         ctx(env),
       ) as Result;
       assert.equal(tinyAmount.isError, true);
+    } finally {
+      cleanupTestEnv(env);
+    }
+  });
+
+  it("bill delete：删除模板并取消关联提醒日程，历史入账记录保留（P1-5）", (t) => {
+    freeze(t, "2026-11-04T10:00:00+08:00");
+    const env = makeTestEnv();
+    try {
+      const ledger = createLedger(env.db, "家庭");
+      const billId = addPhoneBill(env, ledger.id, "2026-11-04");
+      const sid = scheduleIdOf(env, billId);
+      call(env, { action: "pay", id: billId });
+      assert.equal(expenses(env).length, 1);
+
+      const deleted = call(env, { action: "delete", id: billId });
+      assert.equal((deleted.已删除 as { id: string }).id, billId);
+      assert.equal((deleted.已删除 as { 名称: string }).名称, "话费");
+
+      assert.equal(call(env, { action: "list", status: "all" }).数量, 0);
+      const sch = env.db.prepare("SELECT status FROM schedules WHERE id = ?").get(sid) as {
+        status: string;
+      };
+      assert.equal(sch.status, "cancelled", "删除模板应一并取消关联提醒日程");
+      assert.equal(expenses(env).length, 1, "历史入账不得被删除");
+    } finally {
+      cleanupTestEnv(env);
+    }
+  });
+
+  it("bill update 支持改到期日/周期/时刻/提醒开关，原子同步关联日程（P1-5）", (t) => {
+    freeze(t, "2026-11-04T10:00:00+08:00");
+    const env = makeTestEnv();
+    try {
+      const ledger = createLedger(env.db, "家庭");
+      const billId = addPhoneBill(env, ledger.id, "2026-11-10", { time: "09:00" });
+      const oldSid = scheduleIdOf(env, billId);
+
+      // 修改到期日、周期（每 2 周）、提醒时刻
+      const updated = call(env, {
+        action: "update",
+        id: billId,
+        date: "2026-11-15",
+        freq: "weekly",
+        interval: 2,
+        time: "18:30",
+      });
+      const view = updated.已更新 as { 下次到期: string; 提醒时刻: string };
+      assert.equal(view.下次到期, "2026-11-15");
+      assert.equal(view.提醒时刻, "18:30");
+
+      const newSid = scheduleIdOf(env, billId);
+      assert.notEqual(newSid, oldSid);
+      const oldSchedule = env.db
+        .prepare("SELECT status FROM schedules WHERE id = ?")
+        .get(oldSid) as { status: string };
+      assert.equal(oldSchedule.status, "cancelled", "旧关联日程应已取消");
+      assert.deepEqual(eventDates(env, newSid).slice(0, 2), ["2026-11-15", "2026-11-29"]);
+
+      // 关闭自动提醒：取消日程、下次到期为 null
+      const muted = call(env, { action: "update", id: billId, remind: false });
+      assert.equal((muted.已更新 as { 自动提醒: boolean; 下次到期: null }).自动提醒, false);
+      assert.equal((muted.已更新 as { 下次到期: null }).下次到期, null);
+      const midSchedule = env.db
+        .prepare("SELECT status FROM schedules WHERE id = ?")
+        .get(newSid) as { status: string };
+      assert.equal(midSchedule.status, "cancelled");
+
+      // 重新开启自动提醒：重建关联日程
+      const reenabled = call(env, { action: "update", id: billId, remind: true });
+      assert.equal((reenabled.已更新 as { 自动提醒: boolean }).自动提醒, true);
+      assert.equal((reenabled.已更新 as { 下次到期: string }).下次到期, "2026-11-15");
+    } finally {
+      cleanupTestEnv(env);
+    }
+  });
+
+  it("关联提醒日程被外部删除后，list 标注提醒已断开，resume 或 update {remind:true} 可重建（P1-5）", (t) => {
+    freeze(t, "2026-11-04T10:00:00+08:00");
+    const env = makeTestEnv();
+    try {
+      const ledger = createLedger(env.db, "家庭");
+      const billId = addPhoneBill(env, ledger.id, "2026-11-10");
+      const sid = scheduleIdOf(env, billId);
+
+      // 外部经 schedule delete 删除关联提醒日程
+      const delRes = scheduleTool({ action: "delete", id: sid }, ctx(env)) as Result;
+      assert.notEqual(delRes.isError, true, delRes.content[0]?.text);
+
+      const listed = call(env, { action: "list" });
+      const item = (listed.周期账 as Record<string, unknown>[])[0];
+      assert.match(String(item?.提醒状态 ?? ""), /已断开/);
+      assert.equal(item?.下次到期, null);
+
+      // 路径 1：resume 重建绑定
+      const repaired = call(env, { action: "resume", id: billId });
+      const repairedView = repaired.已恢复 as Record<string, unknown>;
+      assert.equal(repairedView.提醒状态, undefined, "重建后不应再报已断开");
+      assert.equal(repairedView.下次到期, "2026-11-10");
+
+      // 再次断开并用路径 2：update { remind: true } 重建
+      const delRes2 = scheduleTool(
+        { action: "delete", id: scheduleIdOf(env, billId) },
+        ctx(env),
+      ) as Result;
+      assert.notEqual(delRes2.isError, true, delRes2.content[0]?.text);
+      const repaired2 = call(env, { action: "update", id: billId, remind: true });
+      const view2 = repaired2.已更新 as Record<string, unknown>;
+      assert.equal(view2.提醒状态, undefined);
+      assert.equal(view2.下次到期, "2026-11-10");
+    } finally {
+      cleanupTestEnv(env);
+    }
+  });
+
+  it("bill pay 错误口径统一：缺 id/match 返回 isError，多命中返回 多个候选 列表（P1-5）", (t) => {
+    freeze(t, "2026-11-04T10:00:00+08:00");
+    const env = makeTestEnv();
+    try {
+      const ledger = createLedger(env.db, "家庭");
+      addPhoneBill(env, ledger.id, "2026-11-10", { name: "移动话费" });
+      addPhoneBill(env, ledger.id, "2026-11-12", { name: "联通话费" });
+
+      const missing = billTool({ action: "pay" }, ctx(env)) as Result;
+      assert.equal(missing.isError, true, "缺 id/match 应返回 fail");
+      assert.match(missing.content[0]?.text ?? "", /需要 id 或 match/);
+
+      const multi = call(env, { action: "pay", match: "话费" });
+      assert.equal(multi.结果, "多个候选");
+      const candidates = multi.候选 as { id: string; 名称: string }[];
+      assert.equal(candidates.length, 2);
+      assert.deepEqual(candidates.map((c) => c.名称).sort(), ["移动话费", "联通话费"]);
+    } finally {
+      cleanupTestEnv(env);
+    }
+  });
+
+  it("家庭账本周期账使用家庭共享分类别名，个人账本保持隔离（P1-2 + P1-5）", (t) => {
+    freeze(t, "2026-11-04T10:00:00+08:00");
+    const env = makeTestEnv();
+    try {
+      env.db
+        .prepare(
+          "INSERT INTO profiles (id, created_at) VALUES ('member_b', '2026-01-01T00:00:00Z')",
+        )
+        .run();
+      const household = createLedger(env.db, "家庭");
+      const personalB = createLedger(env.db, "B私人", "member_b");
+      // 家庭共享分类字典：手机费 -> 通讯
+      changeCategoryAlias(env.db, null, { category: "通讯", alias: "手机费" });
+
+      const bHousehold = call(
+        env,
+        {
+          action: "add",
+          name: "手机费",
+          amount: 50,
+          category: "手机费",
+          ledger_id: household.id,
+          date: "2026-11-10",
+        },
+        "member_b",
+      );
+      assert.equal(
+        (bHousehold.已创建 as { 分类: string }).分类,
+        "通讯",
+        "家庭账本周期账应命中家庭共享分类别名",
+      );
+
+      const bPersonal = call(
+        env,
+        {
+          action: "add",
+          name: "私人话费",
+          amount: 30,
+          category: "手机费",
+          ledger_id: personalB.id,
+          date: "2026-11-10",
+        },
+        "member_b",
+      );
+      assert.equal(
+        (bPersonal.已创建 as { 分类: string }).分类,
+        "手机费",
+        "个人账本周期账不应套用家庭别名",
+      );
     } finally {
       cleanupTestEnv(env);
     }

@@ -461,15 +461,16 @@ function checkStaleActiveOneOffs(config: ResolvedConfig): CheckResult {
   try {
     db = new DatabaseSync(config.dbPath, { readOnly: true });
     db.exec("PRAGMA busy_timeout = 2000");
-    // 与 modules/schedule 的 expiredOneOff 同口径：公历 + 无循环规则 + 开始日早于今天，
-    // 这里再叠加 status='active'（写入侧不需要，存量排查需要）。
+    // 一次性待办在次日（start_date = yesterday）仍保留 active 等待 09:00 主动跟进询问；
+    // 早于昨天的活跃公历一次性日程才视为不会再触发的存量死行。
+    const yesterday = now().minus({ days: 1 }).toISODate() as string;
     const rows = db
       .prepare(
         `SELECT id, profile_id, title FROM schedules
          WHERE recurrence_json IS NULL AND calendar = 'solar' AND start_date < ? AND status = 'active'
          ORDER BY start_date, id`,
       )
-      .all(todayIso()) as { id: string; profile_id: string; title: string }[];
+      .all(yesterday) as { id: string; profile_id: string; title: string }[];
     if (rows.length === 0) return ok(name, "没有活跃的已过期一次性日程");
     const shown = rows
       .slice(0, 5)
@@ -523,35 +524,27 @@ async function checkLive(config: ResolvedConfig): Promise<CheckResult[]> {
   }
 
   if (alive) {
-    // /api/status 主要用来确认鉴权通路：配了 WEB_API_TOKEN 时最容易在这里与 daemon 对不上
     try {
-      await fetchLiveJson<{ ok?: boolean }>(`${base}/api/status`, token);
+      const jobs = await fetchLiveJson<{ items?: LiveJobItem[] }>(`${base}/api/jobs`, token);
       results.push(
         ok(
-          "只读 API",
-          `/api/status 可读（${token === undefined ? "未启用 token" : "Bearer 鉴权通过"}）`,
+          "运维 API",
+          `/api/jobs 可读（${token === undefined ? "未启用 token" : "Bearer 鉴权通过"}）`,
         ),
       );
+      results.push(...checkJobFreshness(jobs.items ?? [], now()));
     } catch (e) {
       results.push(
-        warn(
-          "只读 API",
-          `/api/status 读取失败：${
+        fail(
+          "任务新鲜度",
+          `读取 /api/jobs 失败：${
             e instanceof Error ? e.message : String(e)
           }（检查本机 .env 的 WEB_API_TOKEN 是否与 daemon 一致）`,
         ),
       );
     }
-    try {
-      const jobs = await fetchLiveJson<{ items?: LiveJobItem[] }>(`${base}/api/jobs`, token);
-      results.push(...checkJobFreshness(jobs.items ?? [], now()));
-    } catch (e) {
-      results.push(
-        fail("任务新鲜度", `读取 /api/jobs 失败：${e instanceof Error ? e.message : String(e)}`),
-      );
-    }
   } else {
-    // 后续检查都依赖 /api/*：daemon 没起来时重复报同一件事只会淹没第一因
+    // 后续检查都依赖 /api/jobs：daemon 没起来时重复报同一件事只会淹没第一因
     results.push(warn("任务新鲜度", "daemon 未存活，无法检查任务新鲜度"));
   }
 

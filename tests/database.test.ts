@@ -889,3 +889,52 @@ describe("鉴权", () => {
     assert.equal(bearerToken("Bearer   "), undefined);
   });
 });
+
+describe("withTransaction SAVEPOINT 嵌套事务（P1-5）", () => {
+  it("内层失败只回滚内层，外层捕获后仍可正常提交", () => {
+    const env = makeTestEnv();
+    try {
+      withTransaction(env.db, () => {
+        env.db.prepare("INSERT INTO meta (key, value) VALUES ('outer', '1')").run();
+        assert.throws(() => {
+          withTransaction(env.db, () => {
+            env.db.prepare("INSERT INTO meta (key, value) VALUES ('inner', '1')").run();
+            throw new Error("boom");
+          });
+        }, /boom/);
+        env.db.prepare("INSERT INTO meta (key, value) VALUES ('after', '1')").run();
+      });
+      const keys = (
+        env.db
+          .prepare("SELECT key FROM meta WHERE key IN ('outer', 'inner', 'after') ORDER BY key")
+          .all() as { key: string }[]
+      ).map((r) => r.key);
+      assert.deepEqual(keys, ["after", "outer"]);
+      assert.equal(env.db.isTransaction, false);
+    } finally {
+      cleanupTestEnv(env);
+    }
+  });
+
+  it("内层提交后外层失败：整笔回滚（含内层提交的数据）", () => {
+    const env = makeTestEnv();
+    try {
+      assert.throws(() => {
+        withTransaction(env.db, () => {
+          env.db.prepare("INSERT INTO meta (key, value) VALUES ('outer2', '1')").run();
+          withTransaction(env.db, () => {
+            env.db.prepare("INSERT INTO meta (key, value) VALUES ('inner2', '1')").run();
+          });
+          throw new Error("outer-boom");
+        });
+      }, /outer-boom/);
+      const keys = env.db
+        .prepare("SELECT key FROM meta WHERE key IN ('outer2', 'inner2')")
+        .all() as { key: string }[];
+      assert.deepEqual(keys, []);
+      assert.equal(env.db.isTransaction, false);
+    } finally {
+      cleanupTestEnv(env);
+    }
+  });
+});

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { beforeEach, describe, it } from "node:test";
 import { DateTime } from "luxon";
 import { resetQweatherStateForTests, saveLocation } from "../src/core/qweather.js";
-import { allTools, type PublishInput, type ToolContext } from "../src/core/registry.js";
+import type { PublishInput, ToolContext } from "../src/core/registry.js";
 import { setSetting } from "../src/core/settings.js";
 import {
   runAlertWatch,
@@ -163,8 +163,7 @@ async function setTravel(
   endOffset: number,
 ): Promise<{ 已设置出行: { 城市: string }; 生效: boolean }> {
   const result = await tool(env, {
-    view: "travel",
-    action: "set",
+    action: "travel_set",
     city,
     start: dayOffset(startOffset),
     end: dayOffset(endOffset),
@@ -196,16 +195,15 @@ beforeEach(() => {
   resetQweatherStateForTests();
 });
 
-describe("weather 出行模式：set / show / clear", () => {
-  it("set 解析并保存计划（城市/城市ID/经纬度/起止），show 返回计划与生效状态，clear 后 show 为 null", async () => {
+describe("weather 出行模式：travel_set / travel_show / travel_clear", () => {
+  it("travel_set 解析并保存计划，travel_show 返回计划与生效状态，travel_clear 后返回结构化空对象", async () => {
     const env = makeTestEnv(ENV);
     try {
       await withMockFetch(handlerFor, async (calls) => {
         const start = dayOffset(1);
         const end = dayOffset(3);
         const set = await tool(env, {
-          view: "travel",
-          action: "set",
+          action: "travel_set",
           city: "上海",
           start,
           end,
@@ -222,9 +220,9 @@ describe("weather 出行模式：set / show / clear", () => {
           start,
           end,
         });
-        assert.equal(geoCount(calls), 1, "set 应只调用一次 GeoAPI");
+        assert.equal(geoCount(calls), 1, "travel_set 应只调用一次 GeoAPI");
 
-        const show = await tool(env, { view: "travel", action: "show" });
+        const show = await tool(env, { action: "travel_show" });
         const showPayload = jsonOf<{
           出行模式: { 城市: string; 开始: string; 结束: string };
           生效: boolean;
@@ -234,17 +232,22 @@ describe("weather 出行模式：set / show / clear", () => {
         assert.equal(showPayload.出行模式.结束, end);
         assert.equal(showPayload.生效, false);
 
-        const clear = await tool(env, { view: "travel", action: "clear" });
+        const clear = await tool(env, { action: "travel_clear" });
         assert.match(contentOf(clear), /已清除出行模式/);
-        assert.equal(travelPlanOf(env), undefined, "clear 应删除 settings.travel_plan");
-        assert.equal(jsonOf(await tool(env, { view: "travel", action: "show" })), null);
+        assert.equal(travelPlanOf(env), undefined, "travel_clear 应删除 settings.travel_plan");
+        const emptyShow = jsonOf<{ 出行模式: null; 生效: boolean; 今天: string }>(
+          await tool(env, { action: "travel_show" }),
+        );
+        assert.equal(emptyShow.出行模式, null);
+        assert.equal(emptyShow.生效, false);
+        assert.equal(emptyShow.今天, todayIso());
       });
     } finally {
       cleanupTestEnv(env);
     }
   });
 
-  it("重复 set 覆盖旧计划（一个 Profile 同时只保留一份）", async () => {
+  it("重复 travel_set 覆盖旧计划（一个 Profile 同时只保留一份）", async () => {
     const env = makeTestEnv(ENV);
     try {
       await withMockFetch(handlerFor, async () => {
@@ -268,7 +271,7 @@ describe("weather 出行模式：set / show / clear", () => {
 });
 
 describe("weather 出行模式：位置解析", () => {
-  it("窗口内生效：current/forecast/alert/air/air_quality 全用目的地且不再请求 GeoAPI", async () => {
+  it("窗口内生效：current/forecast/alert/air 全用目的地且不再请求 GeoAPI", async () => {
     const env = makeTestEnv(ENV);
     try {
       await withMockFetch(handlerFor, async (calls) => {
@@ -279,7 +282,7 @@ describe("weather 出行模式：位置解析", () => {
         const current = jsonOf<{
           城市: string;
           出行模式: { 城市: string; 起止: string };
-        }>(await tool(env, { view: "current" }));
+        }>(await tool(env, { action: "current" }));
         assert.equal(current.城市, "上海");
         assert.deepEqual(current.出行模式, {
           城市: "上海",
@@ -287,26 +290,20 @@ describe("weather 出行模式：位置解析", () => {
         });
 
         const forecast = jsonOf<{ 城市: string; 出行模式: { 城市: string } }>(
-          await tool(env, { view: "forecast" }),
+          await tool(env, { action: "forecast" }),
         );
         assert.equal(forecast.城市, "上海");
         assert.equal(forecast.出行模式.城市, "上海");
 
-        const alert = await tool(env, { view: "alert" });
+        const alert = await tool(env, { action: "alert" });
         assert.match(contentOf(alert), /上海：当前无生效气象预警/);
         assert.match(contentOf(alert), /出行模式：上海/);
 
         const air = jsonOf<{ 城市: string; 出行模式: { 城市: string } }>(
-          await tool(env, { view: "air" }),
+          await tool(env, { action: "air" }),
         );
         assert.equal(air.城市, "上海");
         assert.equal(air.出行模式.城市, "上海");
-
-        const airTool = allTools().find((t) => t.def.name === "air_quality")?.def;
-        assert.ok(airTool !== undefined, "应注册 air_quality 工具");
-        const airToolResult = await airTool.handler({}, ctxOf(env));
-        assert.equal(jsonOf<{ 城市: string }>(airToolResult).城市, "上海");
-        assert.match(contentOf(airToolResult), /出行模式/);
 
         for (const endpoint of [
           "/weather/v1/current/31.23/121.47",
@@ -341,10 +338,10 @@ describe("weather 出行模式：位置解析", () => {
       await withMockFetch(handlerFor, async (calls) => {
         const setPayload = await setTravel(env, "上海", 5, 10);
         assert.equal(setPayload.生效, false);
-        assert.equal(geoCount(calls), 1, "set 时需要 GeoAPI 解析目的地");
+        assert.equal(geoCount(calls), 1, "travel_set 时需要 GeoAPI 解析目的地");
 
         const current = jsonOf<{ 城市: string; 出行模式?: unknown }>(
-          await tool(env, { view: "current" }),
+          await tool(env, { action: "current" }),
         );
         assert.equal(current.城市, "北京");
         assert.equal(current.出行模式, undefined);
@@ -372,7 +369,7 @@ describe("weather 出行模式：位置解析", () => {
           now: Date.parse(`${dayOffset(2)}T10:00:00+08:00`),
         });
         const current = jsonOf<{ 城市: string; 出行模式?: unknown }>(
-          await tool(env, { view: "current" }),
+          await tool(env, { action: "current" }),
         );
         assert.equal(current.城市, "北京", "窗口结束后应自动回退家位置");
         assert.equal(current.出行模式, undefined);
@@ -389,7 +386,7 @@ describe("weather 出行模式：位置解析", () => {
       await withMockFetch(handlerFor, async (calls) => {
         await setTravel(env, "上海", -1, 1);
         const current = jsonOf<{ 城市: string; 出行模式?: unknown }>(
-          await tool(env, { view: "current", city: "北京" }),
+          await tool(env, { action: "current", city: "北京" }),
         );
         assert.equal(current.城市, "北京");
         assert.equal(current.出行模式, undefined);
@@ -409,14 +406,14 @@ describe("weather 出行模式：位置解析", () => {
         const locate = jsonOf<{
           已设置位置: { city: string };
           出行模式提示?: string;
-        }>(await tool(env, { view: "locate", city: "北京" }));
+        }>(await tool(env, { action: "locate", city: "北京" }));
         assert.equal(locate.已设置位置.city, "北京");
         assert.match(
           locate.出行模式提示 ?? "",
           /出行模式生效中，天气查询仍使用目的地，结束后自动恢复/,
         );
 
-        const current = jsonOf<{ 城市: string }>(await tool(env, { view: "current" }));
+        const current = jsonOf<{ 城市: string }>(await tool(env, { action: "current" }));
         assert.equal(current.城市, "上海", "locate 之后查询仍应使用目的地");
         assert.ok(calls.some((c) => c.url.includes("/weather/v1/current/31.23/121.47")));
       });
@@ -432,18 +429,17 @@ describe("weather 出行模式：参数校验", () => {
     try {
       await withMockFetch(handlerFor, async (calls) => {
         const cases: Array<[string, Record<string, unknown>]> = [
-          ["缺少 action", { view: "travel" }],
+          ["旧写法 view=travel 已移除", { view: "travel" }],
           [
-            "set 缺少 city",
-            { view: "travel", action: "set", start: dayOffset(0), end: dayOffset(1) },
+            "travel_set 缺少 city",
+            { action: "travel_set", start: dayOffset(0), end: dayOffset(1) },
           ],
-          ["set 缺少 start", { view: "travel", action: "set", city: "上海", end: dayOffset(1) }],
-          ["set 缺少 end", { view: "travel", action: "set", city: "上海", start: dayOffset(0) }],
+          ["travel_set 缺少 start", { action: "travel_set", city: "上海", end: dayOffset(1) }],
+          ["travel_set 缺少 end", { action: "travel_set", city: "上海", start: dayOffset(0) }],
           [
             "start 晚于 end",
             {
-              view: "travel",
-              action: "set",
+              action: "travel_set",
               city: "上海",
               start: dayOffset(3),
               end: dayOffset(1),
@@ -452,8 +448,7 @@ describe("weather 出行模式：参数校验", () => {
           [
             "end 早于今天",
             {
-              view: "travel",
-              action: "set",
+              action: "travel_set",
               city: "上海",
               start: dayOffset(-3),
               end: dayOffset(-1),
@@ -462,8 +457,7 @@ describe("weather 出行模式：参数校验", () => {
           [
             "窗口超过 366 天",
             {
-              view: "travel",
-              action: "set",
+              action: "travel_set",
               city: "上海",
               start: dayOffset(0),
               end: dayOffset(366),
@@ -472,8 +466,7 @@ describe("weather 出行模式：参数校验", () => {
           [
             "日期格式非法",
             {
-              view: "travel",
-              action: "set",
+              action: "travel_set",
               city: "上海",
               start: "2026/01/01",
               end: dayOffset(1),
@@ -489,8 +482,7 @@ describe("weather 出行模式：参数校验", () => {
 
         // 上界：恰好 366 天（含首尾）是合法的
         const okResult = await tool(env, {
-          view: "travel",
-          action: "set",
+          action: "travel_set",
           city: "上海",
           start: dayOffset(0),
           end: dayOffset(365),
@@ -595,7 +587,7 @@ describe("weather 出行模式：简报与预警巡检", () => {
 });
 
 describe("weather 出行模式：脏数据", () => {
-  it("settings 里非法 JSON：工具/简报/巡检不崩，show 报告损坏，clear 后可重设", async () => {
+  it("settings 里非法 JSON：工具/简报/巡检不崩，travel_show 报告损坏，travel_clear 后可重设", async () => {
     const env = makeTestEnv(ENV);
     try {
       saveLocation(env.db, "default", HOME);
@@ -606,12 +598,12 @@ describe("weather 出行模式：脏数据", () => {
         .run("default", "travel_plan", "{不是合法 JSON", nowIso());
       await withMockFetch(handlerFor, async (calls) => {
         const current = jsonOf<{ 城市: string; 出行模式?: unknown }>(
-          await tool(env, { view: "current" }),
+          await tool(env, { action: "current" }),
         );
         assert.equal(current.城市, "北京", "损坏的出行计划应被忽略并回退家位置");
         assert.equal(current.出行模式, undefined);
 
-        const show = await tool(env, { view: "travel", action: "show" });
+        const show = await tool(env, { action: "travel_show" });
         assert.match(contentOf(show), /出行计划数据损坏/);
 
         await runDailyBrief();
@@ -622,8 +614,12 @@ describe("weather 出行模式：脏数据", () => {
         await runAlertWatch(); // 不应抛错
         assert.ok(calls.length > 0);
 
-        await tool(env, { view: "travel", action: "clear" });
-        assert.equal(jsonOf(await tool(env, { view: "travel", action: "show" })), null);
+        await tool(env, { action: "travel_clear" });
+        const afterClear = jsonOf<{ 出行模式: null; 生效: boolean }>(
+          await tool(env, { action: "travel_show" }),
+        );
+        assert.equal(afterClear.出行模式, null);
+        assert.equal(afterClear.生效, false);
 
         const reset = await setTravel(env, "上海", -1, 1);
         assert.equal(reset.生效, true, "清除损坏数据后应可重新设置");
@@ -634,7 +630,7 @@ describe("weather 出行模式：脏数据", () => {
     }
   });
 
-  it("字段缺失/类型不对的计划同样安全忽略，且可被新的 set 覆盖", async () => {
+  it("字段缺失/类型不对的计划同样安全忽略，且可被新的 travel_set 覆盖", async () => {
     const env = makeTestEnv(ENV);
     try {
       saveLocation(env.db, "default", HOME);
@@ -645,11 +641,11 @@ describe("weather 出行模式：脏数据", () => {
       });
       await withMockFetch(handlerFor, async () => {
         const current = jsonOf<{ 城市: string; 出行模式?: unknown }>(
-          await tool(env, { view: "current" }),
+          await tool(env, { action: "current" }),
         );
         assert.equal(current.城市, "北京");
         assert.equal(current.出行模式, undefined);
-        assert.match(contentOf(await tool(env, { view: "travel", action: "show" })), /损坏/);
+        assert.match(contentOf(await tool(env, { action: "travel_show" })), /损坏/);
 
         const reset = await setTravel(env, "上海", -1, 1);
         assert.equal(reset.生效, true);

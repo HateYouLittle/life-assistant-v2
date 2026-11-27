@@ -38,17 +38,10 @@ function moduleImportSpecifiers(source: string): string[] {
 const MODULE_REGISTRATION_ENTRY = "../modules/index.js";
 
 /**
- * server 层允许的「模块内部 import」白名单：文件 → 允许的说明符，逐条显式登记。
- *
- * 这些是只读的纯函数/service 读取（与 details.ts、status.ts 同性质的历史技术债），
- * 不是绕过 registry 直调 handler。新增一条必须显式登记（并同步 AGENTS.md 的例外清单），
- * 否则下面的契约扫描会变红 —— 白名单过期（说明符已不再使用）同样变红。
+ * server 层允许的「模块内部 import」白名单：移除看板后当前为空。
+ * 若将来有只读例外需显式登记，过期即红。
  */
-const SERVER_MODULE_IMPORT_ALLOWLIST: Record<string, string[]> = {
-  "budget.ts": ["../modules/bookkeeping/service.js"],
-  "details.ts": ["../modules/bookkeeping/service.js", "../modules/schedule/service.js"],
-  "status.ts": ["../modules/bookkeeping/service.js"],
-};
+const SERVER_MODULE_IMPORT_ALLOWLIST: Record<string, string[]> = {};
 
 describe("registry 契约", () => {
   it("模块重复注册抛错", () => {
@@ -113,7 +106,6 @@ describe("registry 契约", () => {
       .sort();
     // 工具清单是面向 agent 的契约：改名/增删必须同步 README 与 skill/SKILL.md
     assert.deepEqual(tools, [
-      "air_quality",
       "bill",
       "expense",
       "holiday",
@@ -268,21 +260,18 @@ describe("registry 契约", () => {
   });
 
   it("契约扫描能抓住「server 直接 import 模块内部」的新违规（变异自证）", () => {
-    // ① 在真实的 details.ts 源码上插一行直调模块 index（handler 层，比 service 更深一层）：
+    // ① 在真实的 ops.ts 源码上插一行直调模块 index（handler 层）：
     //    扫描必须把它判成违规，且白名单里不得有它 —— 否则这条测试只是恒绿摆设。
     const serverDir = fileURLToPath(new URL("../src/server/", import.meta.url));
-    const detailsSource = readFileSync(join(serverDir, "details.ts"), "utf8");
-    assert.ok(
-      !detailsSource.includes("modules/schedule/index.js"),
-      "details.ts 不应 import 模块 handler（只允许只读 service 纯函数）",
-    );
-    const mutated = `${detailsSource}\nimport { scheduleTool } from "../modules/schedule/index.js";\n`;
+    const opsSource = readFileSync(join(serverDir, "ops.ts"), "utf8");
+    assert.ok(!opsSource.includes("modules/schedule/index.js"), "ops.ts 不应 import 模块 handler");
+    const mutated = `${opsSource}\nimport { scheduleTool } from "../modules/schedule/index.js";\n`;
     const found = moduleImportSpecifiers(mutated);
     assert.ok(
       found.includes("../modules/schedule/index.js"),
       `变异后的直调没有被扫描抓到：${JSON.stringify(found)}`,
     );
-    const allowed = new Set(SERVER_MODULE_IMPORT_ALLOWLIST["details.ts"] ?? []);
+    const allowed = new Set(SERVER_MODULE_IMPORT_ALLOWLIST["ops.ts"] ?? []);
     assert.ok(
       found.some((specifier) => specifier !== MODULE_REGISTRATION_ENTRY && !allowed.has(specifier)),
       "白名单不得放行模块 index（handler 层），否则违规会被静默吞掉",
@@ -328,9 +317,12 @@ describe("invokeTool 的参数透传口径", () => {
       const okResult = await invokeTool("schedule", { action: "upcoming", limit: 1 }, ctx);
       assert.notEqual(okResult.isError, true, String(okResult.content[0]?.text ?? ""));
 
-      // 没有 fields 白名单的工具（weather/holiday 保持现状）不因多余字段报错
-      const lenient = await invokeTool("holiday", { action: "next" }, ctx);
-      assert.notEqual(lenient.isError, true, String(lenient.content[0]?.text ?? ""));
+      // holiday 也已接入 fields 白名单：合法请求放行，未知字段拒绝
+      const holidayOk = await invokeTool("holiday", { action: "next" }, ctx);
+      assert.notEqual(holidayOk.isError, true, String(holidayOk.content[0]?.text ?? ""));
+      const holidayBad = await invokeTool("holiday", { action: "next", date: "2026-01-01" }, ctx);
+      assert.equal(holidayBad.isError, true, "holiday next 不应接受 date");
+      assert.match(String(holidayBad.content[0]?.text ?? ""), /未知字段: date/);
     } finally {
       cleanupTestEnv(env);
     }

@@ -251,8 +251,6 @@ describe("doctor --live", () => {
     const token = "t".repeat(32);
     const stub = await startStub({
       "/healthz": { body: { ok: true, version: "2.0.0", uptime_s: 7200 } },
-      "/api/status": (auth) =>
-        auth === `Bearer ${token}` ? { body: { ok: true } } : { status: 401, body: {} },
       "/api/jobs": (auth) =>
         auth === `Bearer ${token}` ? { body: { items: FRESH_JOBS } } : { status: 401, body: {} },
     });
@@ -261,7 +259,7 @@ describe("doctor --live", () => {
       seedBackup(doctorEnv.dir, { ageHours: 1 });
       const report = await runDoctor(doctorEnv.env, { live: true });
       assert.equal(levelOf(report.checks, "daemon 存活"), "ok");
-      assert.equal(levelOf(report.checks, "只读 API"), "ok", "/api/status 必须能读");
+      assert.equal(levelOf(report.checks, "运维 API"), "ok", "/api/jobs 必须能读");
       for (const key of [
         "weather.daily_brief",
         "weather.evening_brief",
@@ -342,7 +340,7 @@ describe("doctor --live", () => {
       seedBackup(doctorEnv.dir, { ageHours: 1 });
       const report = await runDoctor(doctorEnv.env, { live: true });
       assert.equal(levelOf(report.checks, "daemon 存活"), "ok");
-      assert.equal(levelOf(report.checks, "只读 API"), "ok");
+      assert.equal(levelOf(report.checks, "运维 API"), "ok");
       assert.ok(
         stub.requests.some((request) => request.path === "/healthz"),
         `live 自检必须真的打到桩服务：${JSON.stringify(stub.requests)}`,

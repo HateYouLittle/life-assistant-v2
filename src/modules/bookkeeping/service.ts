@@ -166,13 +166,25 @@ export const RECENT_CATEGORY_DAYS = 90;
 /** 「常用分类」回显条数上限（按出现次数取 top N） */
 export const RECENT_CATEGORY_LIMIT = 5;
 
-/** 分类字典的设置键（按 Profile 存储）：{ 标准名: [别名...] } */
+/** 个人账本分类字典的设置键（按 Profile 存在 settings 表）：{ 标准名: [别名...] } */
 export const CATEGORY_DICT_SETTING = "expense_categories";
+/** 家庭账本共享分类字典的存储键（存在 meta 表，不依赖 profiles 外键，避免污染 listProfiles） */
+export const HOUSEHOLD_CATEGORY_DICT_KEY = "household_expense_categories";
+/** 分类字典作用域：null = 家庭账本全家共享；string = 该 Profile 个人账本私有 */
+export type CategoryScope = string | null;
 /** 分类名/别名的长度上限：与 expenses.category 的既有口径一致（normalizedCategory 同值） */
 export const CATEGORY_LABEL_MAX_LENGTH = 20;
 
 /** 分类字典：标准名 → 别名列表（保持写入顺序，便于工具回显） */
 export type CategoryDictionary = Record<string, string[]>;
+
+/** 按账本归属解析分类字典作用域：家庭账本（owner_profile_id=NULL）走共享字典，个人账本走归属人私有字典 */
+export function categoryScopeForLedger(
+  ledger: Pick<LedgerRow, "owner_profile_id"> | undefined,
+  fallbackProfileId: string,
+): CategoryScope {
+  return ledger !== undefined ? ledger.owner_profile_id : fallbackProfileId;
+}
 
 /**
  * 分类名/别名的匹配键：trim + 大小写折叠。
@@ -191,12 +203,27 @@ function assertCategoryLabel(value: string, what: string): void {
   }
 }
 
+function readRawCategoryDictionary(db: DatabaseSync, scope: CategoryScope): unknown {
+  if (scope === null) {
+    const row = db
+      .prepare("SELECT value FROM meta WHERE key = ?")
+      .get(HOUSEHOLD_CATEGORY_DICT_KEY) as { value: string } | undefined;
+    if (row === undefined) return undefined;
+    try {
+      return JSON.parse(row.value) as unknown;
+    } catch {
+      return undefined;
+    }
+  }
+  return getSetting<unknown>(db, scope, CATEGORY_DICT_SETTING);
+}
+
 /**
- * 读取分类字典。`getSetting` 已防坏 JSON；这里再防形状（手工改库写出
- * `{"餐饮": "吃饭"}` / 非字符串别名时按缺省处理，不能让记账写路径因一条坏设置整体失败）。
+ * 读取分类字典。`scope = null` 读家庭共享字典（meta 表），`scope = profileId` 读个人私有字典（settings 表）。
+ * 坏 JSON 或非法形状按空字典降级，不能让记账写路径因一条坏设置整体失败。
  */
-export function getCategoryDictionary(db: DatabaseSync, profileId: string): CategoryDictionary {
-  const raw = getSetting<unknown>(db, profileId, CATEGORY_DICT_SETTING);
+export function getCategoryDictionary(db: DatabaseSync, scope: CategoryScope): CategoryDictionary {
+  const raw = readRawCategoryDictionary(db, scope);
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return {};
   const dict: CategoryDictionary = {};
   for (const [name, aliases] of Object.entries(raw as Record<string, unknown>)) {
@@ -212,11 +239,11 @@ export function getCategoryDictionary(db: DatabaseSync, profileId: string): Cate
 /**
  * 覆盖写入分类字典。写入前统一校验（标准名/别名 1-20 字、折叠后全局唯一）：
  * 同一串文本既是某标准名又是另一类别名时，normalizeCategory 的匹配结果会变成
- * 「按对象键顺序先到先得」，同一句话在不同 Profile 上归到不同分类，必须在这里拒绝。
+ * 「按对象键顺序先到先得」，必须在这里拒绝。
  */
 export function setCategoryDictionary(
   db: DatabaseSync,
-  profileId: string,
+  scope: CategoryScope,
   dict: CategoryDictionary,
 ): void {
   const nameKeys = new Map<string, string>();
@@ -249,7 +276,14 @@ export function setCategoryDictionary(
   // 写的是 trim 后的规范形状：读路径虽然也会 trim，但写入时就规整，回显不会带多余空白
   const normalized: CategoryDictionary = {};
   for (const { name, aliases } of entries) normalized[name] = aliases;
-  setSetting(db, profileId, CATEGORY_DICT_SETTING, normalized);
+  if (scope === null) {
+    db.prepare(
+      `INSERT INTO meta (key, value) VALUES (?, ?)
+       ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+    ).run(HOUSEHOLD_CATEGORY_DICT_KEY, JSON.stringify(normalized));
+  } else {
+    setSetting(db, scope, CATEGORY_DICT_SETTING, normalized);
+  }
 }
 
 /**
@@ -261,11 +295,11 @@ export function setCategoryDictionary(
  * 空/纯空白返回空串，交给 normalizedCategory 回落默认分类「其他」。
  * 只作用于**新写入/显式更新**的分类，不改动已存在账目的分类文本。
  */
-export function normalizeCategory(db: DatabaseSync, profileId: string, input: string): string {
+export function normalizeCategory(db: DatabaseSync, scope: CategoryScope, input: string): string {
   const trimmed = input.trim();
   if (trimmed === "") return "";
   const key = categoryKey(trimmed);
-  const dict = getCategoryDictionary(db, profileId);
+  const dict = getCategoryDictionary(db, scope);
   for (const name of Object.keys(dict)) {
     if (categoryKey(name) === key) return name;
   }
@@ -291,7 +325,7 @@ export interface CategoryAliasState {
  */
 export function changeCategoryAlias(
   db: DatabaseSync,
-  profileId: string,
+  scope: CategoryScope,
   input: { category: string; alias: string; remove?: boolean },
 ): CategoryAliasState {
   const category = input.category.trim();
@@ -303,7 +337,7 @@ export function changeCategoryAlias(
   if (categoryFold === aliasFold)
     throw new Error(`别名与标准名冲突：别名不能与分类名相同（${category}）`);
 
-  const dict = getCategoryDictionary(db, profileId);
+  const dict = getCategoryDictionary(db, scope);
   const existingName = Object.keys(dict).find((name) => categoryKey(name) === categoryFold);
   const name = existingName ?? category;
 
@@ -311,7 +345,7 @@ export function changeCategoryAlias(
     if (existingName === undefined) return { name, aliases: [] };
     const next = (dict[name] ?? []).filter((item) => categoryKey(item) !== aliasFold);
     dict[name] = next;
-    setCategoryDictionary(db, profileId, dict);
+    setCategoryDictionary(db, scope, dict);
     return { name, aliases: next };
   }
 
@@ -338,7 +372,7 @@ export function changeCategoryAlias(
     return { name, aliases: [...current] }; // 已存在（同一分类）：幂等
   }
   dict[name] = [...current, alias];
-  setCategoryDictionary(db, profileId, dict);
+  setCategoryDictionary(db, scope, dict);
   return { name, aliases: [...(dict[name] ?? [])] };
 }
 
@@ -353,16 +387,17 @@ export interface CategorySummaryRow {
 /**
  * 分类总览：分类字典里的标准名（含从未使用过的）+ 近 N 天实际用过、但不在字典里的分类。
  *
- * 统计口径：**当前 Profile 可见的活动账本**（家庭 + 自己的个人），与 ledger list 一致 ——
- * 别人的个人账本里的分类不能出现在我的分类治理视图里。历史数据若以别名形式记账，
- * 会按折叠值计入对应标准名（否则「吃饭」记了 20 笔、标准名却显示 0 笔，用户会以为丢账）。
- * 字典为空时结果就是「近 90 天实际用过的分类」，供一键建别名。
+ * 统计口径与字典作用域对齐：
+ * - `scope = null`（默认）：家庭共享字典 + 全部活动家庭账本近 N 天用量；
+ * - `scope = profileId`：该 Profile 私有字典 + 该 Profile 活动个人账本近 N 天用量。
+ * 历史数据若以别名形式记账，会按折叠值计入对应标准名。
  */
 export function categorySummary(
   db: DatabaseSync,
   profileId: string,
-  opts: { today?: string; days?: number } = {},
+  opts: { today?: string; days?: number; scope?: CategoryScope } = {},
 ): CategorySummaryRow[] {
+  const scope: CategoryScope = opts.scope === undefined ? null : opts.scope;
   const today = opts.today ?? todayIso();
   const days = Math.max(1, opts.days ?? RECENT_CATEGORY_DAYS);
   const from = DateTime.fromISO(today, { zone: TZ })
@@ -370,16 +405,18 @@ export function categorySummary(
     .toISODate();
   const usage = new Map<string, { raw: string; count: number; cents: number }>();
   if (from !== null) {
+    const ledgerFilter = scope === null ? "l.owner_profile_id IS NULL" : "l.owner_profile_id = ?";
+    const queryParams = scope === null ? [from, today] : [scope, from, today];
     const rows = db
       .prepare(
         `SELECT e.category AS category, COUNT(*) AS n, SUM(e.amount_cents) AS cents
          FROM expenses e JOIN ledgers l ON l.id = e.ledger_id
-         WHERE (l.owner_profile_id IS NULL OR l.owner_profile_id = ?)
+         WHERE ${ledgerFilter}
            AND l.archived_at IS NULL
            AND e.spent_on >= ? AND e.spent_on <= ?
          GROUP BY e.category`,
       )
-      .all(profileId, from, today) as { category: string; n: number; cents: number }[];
+      .all(...queryParams) as { category: string; n: number; cents: number }[];
     for (const row of rows) {
       const key = categoryKey(row.category);
       const hit = usage.get(key);
@@ -391,7 +428,7 @@ export function categorySummary(
       }
     }
   }
-  const dict = getCategoryDictionary(db, profileId);
+  const dict = getCategoryDictionary(db, scope === null ? null : profileId);
   const matchedKeys = new Set<string>();
   const items: CategorySummaryRow[] = [];
   for (const [name, aliases] of Object.entries(dict)) {
@@ -572,9 +609,10 @@ export function addExpenseChecked(
   if (ledger.archived_at !== null) throw new Error(`账本已归档: ${ledger.name}`);
   assertValidAmountCents(input.amountCents);
   // 先过分类字典（别名 → 标准名），再走既有归一（空白 → 「其他」、≤20 字）：
-  // 字典是「可选路由表」，未命中的自由文本原样保留。
+  // 家庭账本用全家共享字典，个人账本用归属人私有字典；未命中的自由文本原样保留。
+  const categoryScope = categoryScopeForLedger(ledger, profileId);
   const category = normalizedCategory(
-    input.category === undefined ? undefined : normalizeCategory(db, profileId, input.category),
+    input.category === undefined ? undefined : normalizeCategory(db, categoryScope, input.category),
   );
   const note = normalizedNote(input.note);
   const spentOn = normalizedSpentOn(input.spentOn);
@@ -677,9 +715,12 @@ export function updateExpenseChecked(
   patch: ExpensePatch,
 ): ExpenseRow {
   if (patch.category === undefined) return updateExpense(db, id, patch);
+  const existing = getExpense(db, id);
+  const ledger = existing === undefined ? undefined : getLedger(db, existing.ledger_id);
+  const categoryScope = categoryScopeForLedger(ledger, profileId);
   return updateExpense(db, id, {
     ...patch,
-    category: normalizeCategory(db, profileId, patch.category),
+    category: normalizeCategory(db, categoryScope, patch.category),
   });
 }
 

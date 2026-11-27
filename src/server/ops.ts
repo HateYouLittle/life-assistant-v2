@@ -1,11 +1,18 @@
 import { statSync } from "node:fs";
+import { createRequire } from "node:module";
 import type { DatabaseSync } from "node:sqlite";
-import { Hono } from "hono";
+import { type Context, Hono } from "hono";
 import type { ResolvedConfig } from "../config.js";
 import { resolveIdentity } from "../core/auth.js";
 import { backupStatus } from "../core/backup.js";
-import { probeWritable } from "../core/database.js";
-import { lastJobRun, lastOkJobRun } from "../core/jobs.js";
+import { pingDatabase, probeWritable } from "../core/database.js";
+import {
+  createJobRunStatsReader,
+  type JobRunRow,
+  lastJobRun,
+  lastOkJobRun,
+  recentJobRuns,
+} from "../core/jobs.js";
 import { logger, sanitizeLogText } from "../core/logger.js";
 import { gaugeValue, incCounter, snapshotCounters } from "../core/metrics.js";
 import {
@@ -17,17 +24,17 @@ import {
 } from "../core/notify.js";
 import { qweatherUsage } from "../core/qweather.js";
 import { envClientAddress } from "../core/ratelimit.js";
-import { allJobs } from "../core/registry.js";
+import { allJobs, type JobDef } from "../core/registry.js";
+
+const require = createRequire(import.meta.url);
+const VERSION = (require("../../package.json") as { version: string }).version;
 
 /**
- * 运维端点：Prometheus 文本指标（`/metrics`）与就绪探针（`/readyz`）。
+ * 运维端点：存活探针（`/healthz`）、就绪探针（`/readyz`）、Prometheus 文本指标（`/metrics`）
+ * 以及供 `doctor --live` 查询定时任务新鲜度的只读接口（`/api/jobs`）。
  *
- * 为什么单独一个 app 而不塞进 status.ts：这两个端点的「数据口径 + 鉴权面」和状态页
- * （个人数据看板）完全不同 —— `/metrics` 只给 master token，`/readyz` 完全不鉴权
- * （外部监控/launchd 探针不能持有凭据）。混在一起后，改看板鉴权时很容易顺手把探针
- * 也加上 token 校验，监控就静默失效了。
- *
- * 两个端点都不返回个人数据：指标只有计数/字节/时间戳，探针只有原因标识符。
+ * - `/healthz`、`/readyz` 不鉴权（外部监控/systemd 探针不持有凭据），也不返回任何个人数据；
+ * - `/metrics`、`/api/jobs` 仅 master token 可访问（只认 `Authorization: Bearer`，不认 query token）。
  */
 
 /**
@@ -262,6 +269,61 @@ export interface OpsAppOptions {
   readyzCacheMs?: number;
 }
 
+interface JobRunSummary {
+  status: string;
+  started_at: string;
+  finished_at: string | null;
+  error: string | null;
+}
+
+interface JobDetailItem {
+  module: string;
+  name: string;
+  cron: string;
+  last_run: JobRunSummary | null;
+  last_ok_at: string | null;
+  failed_24h: number;
+  recent_runs: JobRunSummary[];
+}
+
+function summarizeRun(row: JobRunRow): JobRunSummary {
+  return {
+    status: row.status,
+    started_at: row.started_at,
+    finished_at: row.finished_at,
+    error: row.error,
+  };
+}
+
+function jobCronExpr(def: JobDef): string {
+  try {
+    return typeof def.cron === "function" ? def.cron() : def.cron;
+  } catch {
+    return "(当前无法求值)";
+  }
+}
+
+function jobDetails(db: DatabaseSync, nowMs: number = Date.now()): JobDetailItem[] {
+  const since24h = new Date(nowMs - 24 * 3600 * 1000).toISOString();
+  const readStats = createJobRunStatsReader(db, since24h);
+  const items: JobDetailItem[] = allJobs().map(({ module, def }) => {
+    const lastRun = lastJobRun(db, def.name);
+    const stats = readStats(def.name);
+    return {
+      module,
+      name: def.name,
+      cron: jobCronExpr(def),
+      last_run: lastRun === undefined ? null : summarizeRun(lastRun),
+      last_ok_at: stats.lastOkStartedAt,
+      failed_24h: stats.failed24h,
+      recent_runs: recentJobRuns(db, { jobName: def.name, limit: 3 }).map(summarizeRun),
+    };
+  });
+  return items.sort((a, b) =>
+    a.module === b.module ? a.name.localeCompare(b.name) : a.module.localeCompare(b.module),
+  );
+}
+
 export function createOpsApp(
   config: ResolvedConfig,
   db: DatabaseSync,
@@ -269,38 +331,63 @@ export function createOpsApp(
 ): Hono {
   const app = new Hono();
 
-  // no-store 逐路由设置，而不用 app.use("*")：本 app 会被 .route("/", …) 挂到根路径上，
-  // 一个 "*" 中间件在 Hono 里会以 "/*" 合并进父路由，从而顺带作用于**同级的其它 app**
-  // （挂载顺序一变，状态页就凭空多出 no-store）。两个端点都是实时结论：被缓存住的
-  // 探针/指标比没有更危险（监控看到的是几分钟前的旧状态）。
-  const NO_STORE = { "Cache-Control": "no-store" } as const;
+  // no-store 逐路由设置，而不用 app.use("*")：避免作为子应用挂载时顺带污染其它同级路由。
+  const NO_STORE = {
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+  } as const;
 
-  app.get("/metrics", (c) => {
-    // 只认 Authorization 头，不接受 ?token=：抓取端（Prometheus/Uptime Kuma）用 header，
-    // 而 URL 里的凭据会进反代/网关访问日志 —— 运维面不该为了便利泄漏 token。
+  const requireMaster = (c: Context, routeLabel: string): Response | null => {
+    // 只认 Authorization 头，不接受 ?token=：运维凭据不应出现在 URL/反代访问日志里。
     const identity = resolveIdentity({
       masterToken: config.webApiToken,
       profileTokens: config.profileTokens,
       authorization: c.req.header("Authorization"),
     });
     if (identity === null) {
-      // 与状态页同一口径：鉴权失败既计数也写 warn 日志。
-      // 公网暴露后 /metrics 是扫描目标之一，只有计数器而没有日志会丢掉「谁在试」的线索。
       incCounter("auth_failed_total");
-      // 来源可能来自 X-Forwarded-For（TRUST_PROXY=1），净化+截断后再落单行日志。
       logger.warn(
-        `鉴权失败: /metrics from ${sanitizeLogText(envClientAddress(c.env, config.trustProxy), 100)}`,
+        `鉴权失败: ${sanitizeLogText(routeLabel, 80)} from ${sanitizeLogText(envClientAddress(c.env, config.trustProxy), 100)}`,
       );
       return c.json({ error: "unauthorized" }, 401, NO_STORE);
     }
     if (identity.kind === "profile") {
       incCounter("auth_forbidden_total");
       return c.json(
-        { error: "forbidden", message: "指标仅 master token 可访问（WEB_API_TOKEN）" },
+        { error: "forbidden", message: "运维接口仅 master token 可访问（WEB_API_TOKEN）" },
         403,
         NO_STORE,
       );
     }
+    return null;
+  };
+
+  // 存活探针：不鉴权、不查明细，只回答「进程还在、库还开着」。
+  app.get("/healthz", (c) => {
+    let healthy = db.isOpen;
+    if (healthy) {
+      try {
+        healthy = pingDatabase(db);
+      } catch {
+        healthy = false;
+      }
+    }
+    return c.json(
+      { ok: healthy, version: VERSION, uptime_s: Math.floor(process.uptime()) },
+      healthy ? 200 : 503,
+      NO_STORE,
+    );
+  });
+
+  app.get("/api/jobs", (c) => {
+    const denied = requireMaster(c, "/api/jobs");
+    if (denied !== null) return denied;
+    return c.json({ items: jobDetails(db) }, 200, NO_STORE);
+  });
+
+  app.get("/metrics", (c) => {
+    const denied = requireMaster(c, "/metrics");
+    if (denied !== null) return denied;
     return c.body(metricsText(config, db, Date.now()), 200, {
       ...NO_STORE,
       "Content-Type": "text/plain; version=0.0.4; charset=utf-8",

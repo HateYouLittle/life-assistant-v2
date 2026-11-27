@@ -1,7 +1,7 @@
 # AGENTS.md
 
 个人生活助理 MCP 服务，面向 Hermes Agent。单守护进程承载 MCP（Streamable HTTP）+ 定时调度 +
-outbox 主动推送 + 状态页，共用一个 SQLite 文件。
+outbox 主动推送 + 运维探针/指标，共用一个 SQLite 文件。
 `README.md` 是权威设计文档（中文），改行为前先读；`skill/SKILL.md` 是面向用户的工具语义。
 
 ## 命令
@@ -11,7 +11,7 @@ outbox 主动推送 + 状态页，共用一个 SQLite 文件。
 ```bash
 npm install
 cp .env.example .env               # DATA_DIR 必须是绝对路径
-npm run typecheck                  # 跑 3 个配置：tsconfig.json、tsconfig.test.json 与 src/server/assets/tsconfig.status.json
+npm run typecheck                  # 跑 2 个配置：tsconfig.json 与 tsconfig.test.json
 npm run lint                       # Biome，error 级诊断会让命令失败
 npm run format:check
 npm test                           # node:test + tsx 跑 tests/**/*.test.ts
@@ -46,8 +46,8 @@ CI（`.github/workflows/ci.yml`）在 Node 22.16.0、22 与 24 上按此顺序�
   统一地址口径（仅当 `TRUST_PROXY=1` 且 socket 对端为回环或私网/局域网地址时才采信 `X-Forwarded-For`，
   取最右侧非私网 IP）。
   `src/core/metrics.ts`：进程内计数器（`auth_failed_total` / `auth_forbidden_total` / `rate_limited_total`）。
-  `src/server/ops.ts`（`/metrics` + `/readyz`）是独立子应用，由 `createHttpHandler` 挂到
-  同一个 Hono 上（共享 Host/Origin 守卫与限流）；`src/server/budget.ts` 是预算看板的纯函数层。
+  `src/server/ops.ts`（`/healthz` + `/readyz` + `/metrics` + `/api/jobs`）由 `createHttpHandler` 挂到
+  同一个 Hono 上（共享 Host/Origin 守卫与限流）；Web 看板页面已彻底移除。
 - `src/core/jobs.ts`：`job_runs` 运行记录（running→ok/failed/skipped）、`CATCHUP_POLICY`
   启动补发白名单、`previousFireTime`（自写 cron 反向求值：支持 `*`、单值、逗号列表、
   `a-b` 范围与 `a-b/n` 步长（步长按 node-cron「展开后取模」语义；单个 `/` 的列表+步长按 node-cron
@@ -68,21 +68,19 @@ CI（`.github/workflows/ci.yml`）在 Node 22.16.0、22 与 24 上按此顺序�
   `createRequestGuard` 是 Host/Origin 守卫，daemon 的 `createHttpHandler` 对所有路径统一调用）。
   `src/restore.ts` 是 `npm run db:restore` 的实现（校验/留底/替换，复用 `backupStatus` 的
   规范文件口径；锁文件损坏/不可读时拒绝恢复）。
-- **核心层不得 import 模块内部。** 这一点由 `tests/registry.test.ts` 的静态 import 扫描强制，
-  而不仅是运行时查重。新模块在 `modules/index.ts` 注册。
+- **核心层与 server 层不得 import 模块内部。** 这一点由 `tests/registry.test.ts` 的静态 import 扫描强制
+  （移除看板后 server 层模块内部 import 白名单已清零）。新模块在 `modules/index.ts` 注册。
 - **非 MCP 调用方一律经 `registry.invokeTool(name, args, ctx)` 调工具**（P2-24）：按名取
   `allTools()` 里的 def、用模块自己的 zod raw shape 校验参数、把 handler 抛错转成工具错误结果。
   新增 HTTP 写入口也必须走这条，**不得 import 模块 index 里的 handler**。
-- server 层的既有例外（`tests/registry.test.ts` 扫描 core + server 两层，例外逐条白名单，白名单
-  过期即报错）：`src/server/details.ts` 与 `src/server/budget.ts` 直接 import bookkeeping/schedule
-  的**纯函数**（monthRange / KIND_LABEL / budgetStatus 等）；`src/server/status.ts` 的 CSV 导出
-  import bookkeeping 的 `expenseCsv`；以及 `import "../modules/index.js"`（模块注册入口，非模块内部实现）。模块间还有一条：
-  `src/modules/weather/briefs.ts` 直接 import `schedule/service.ts` 的 `agendaForDate`。改这些签名可能
-  静默破坏状态页或简报——记得同步检查这几处。
+- 模块间既有依赖：`src/modules/weather/briefs.ts` 直接 import `schedule/service.ts` 的 `agendaForDate`
+  与 `bookkeeping/service.ts` 的今日支出汇总；`src/modules/bills/` 直接 import `bookkeeping/service.ts`
+  与 `schedule/service.ts`。改这些签名时记得同步检查调用方。
 - Runtime 是进程级单例（`src/core/registry.ts` 的 `initRuntime`/`runtime`），只能初始化一次。
   测试必须用 `makeTestEnv()` + `cleanupTestEnv()`（`tests/helpers.ts`），后者会重置 runtime
   并调用 `cancelPendingDrain()`。
-- SQLite：STRICT 表、WAL、开启外键。schema 版本存在 `meta.schema_version`，启动时逐级
+- SQLite：STRICT 表、WAL、开启外键。`withTransaction` 支持嵌套 `SAVEPOINT`（已在事务中时自动用
+  `SAVEPOINT`/`RELEASE`/`ROLLBACK TO`）。schema 版本存在 `meta.schema_version`，启动时逐级
   附加式升级；库版本高于程序 `SCHEMA_VERSION` 时拒绝启动（`src/core/database.ts`）。
   `schedules.escalation_json` 走幂等补列且**不**提升版本号（重建 `schedules` 会破坏
   `occurrences` 外键与 `kind` 的 CHECK），因此 `schema_version` 并非表结构的完整指纹。
@@ -93,7 +91,9 @@ CI（`.github/workflows/ci.yml`）在 Node 22.16.0、22 与 24 上按此顺序�
   v5 新增 `audit_log` 表（历史写接口审计；写入方与 `/api/audit` 均已移除）与 `meta.schema_fingerprint`
   （结构指纹：`db:fingerprint` CLI/doctor 可查；启动时对比并更新，漂移会 warn）。
   v6 新增 `recurring_bills` 周期账模板表（到期提醒复用一条 `schedules` 循环待办，
-  `bill pay` 一步完成并入账、按同一期幂等；删日程时 `schedule_id` 置 NULL、模板保留）。
+  `bill pay` 一步完成并入账、按同一期幂等；`bill update` 支持改到期日/周期/提醒时刻/提醒开关，
+  `bill delete` 删模板并取消提醒；删日程时 `schedule_id` 置 NULL、模板保留并在 `bill list` 标注
+  「已断开」，`bill resume`/`update {remind:true}` 可重建绑定）。
   注意 `audit_log` **既没有写入方也没有读取接口**：原 `/api/quick/*` 与 `/a/*` 签名链接于 2026-11-04
   移除，`src/core/audit.ts`（recordAudit/listAudit）与 `GET /api/audit` 于 2026-11-19 删除；
   表与存量行按附加式迁移保留，保留策略仍按 180 天清旧行。写类工具用 `client_token` 幂等，
@@ -112,17 +112,6 @@ CI（`.github/workflows/ci.yml`）在 Node 22.16.0、22 与 24 上按此顺序�
 - 用 `makeTestEnv(extraEnv)` 搭测试环境；它会建临时 `DATA_DIR`、打开库、种入 profile
   `default`，并把 `publishProfile`/`publishGlobal` 的调用记录到 `env.published`。
   务必在 `finally` 里 `cleanupTestEnv(env)`。
-- 状态页内联 JS 在 `node:vm` + DOM 桩里做端到端测试（`tests/status-page-script.test.ts`），
-  因为纯字符串断言看不出整页渲染故障。浏览器脚本是 `src/server/assets/` 下的真实 `.js`：
-  `shared.js`（`el`/`esc`/`yuan`，只此一份）+ `status-page.js`（看板）。`page-script.ts` 在模块加载时
-  `readAsset` 读入，前面拼一段前导（`var token = (resolveToken)(...)` 等服务端注入的全局），`SCRIPT`
-  = 前导 + shared + 页面脚本。`tsconfig.status.json`（checkJs，`strict:false`）由 `npm run typecheck` 覆盖，
-  前导注入的全局在 `globals.d.ts` 声明；biome 对 `src/server/assets/**` 用单引号并关闭
-  `noInnerDeclarations`（块内 `var` 改 `let` 会改作用域）。`npm run build` 把 `assets/*.js`
-  拷到 `dist/server/assets/`，漏拷会让 dist 启动时读文件失败。
-  `tests/status-page-script-syntax.test.ts` 对状态页脚本跑 `node --check`（P2-23），并断言
-  `esc`/`yuan`/`el` 不出现第二份。部分测试按单行文本断言脚本片段（如 `tests/expense-export.test.ts`），
-  被 biome 折行时用 `// biome-ignore format:` 保留整句，不要改断言。
 - 走 `createHttpHandler` 的测试会经过 Host/Origin 守卫：用 `http.request` 指向 `127.0.0.1`
   时 Host 自动放行（回环主机名不限端口）；要测拒绝路径就直接构造 `IncomingMessage` 风格的
   `{ headers }` 调 `createRequestGuard(config)`。
@@ -175,11 +164,9 @@ CI（`.github/workflows/ci.yml`）在 Node 22.16.0、22 与 24 上按此顺序�
   handler 收到**原定时刻**）；非白名单（含每分钟 `tick`）保持默认关闭。**必须配合分钟级槽位守卫**：
   node-cron 开启该开关后即使没有任何阻塞，同一分钟也会触发两次（实测 `lastExecution` 被
   `setMilliseconds(0)` 后下一次轮询再匹配一次），守卫保证同一触发时刻只执行一次。
-- **鉴权矩阵**：`/api/*`（看板/只读）认 master 与 Profile token —— master=家庭看板（家庭账本
-  支出 + 所有 Profile 日程/通知），Profile token=个人视图（家庭+本人个人账本、仅自己的日程/
-  通知/投递）；身份由 `resolveIdentity` 反查（**绝不读 `X-Hermes-Profile`**）；
-  `/mcp` 两者都认，但 Profile token 强绑定自己的 Profile，会话与 token 不一致 → 403；
-  `/metrics` 只认 master；`/readyz`、`/healthz` 无需凭据。新增接口时先想清楚属于哪一档、按什么身份过滤。
+- **鉴权矩阵**：`/mcp` 认 master 与 Profile token，Profile token 强绑定自己的 Profile，
+  会话与 token 不一致 → 403；`/metrics` 与 `/api/jobs` 只认 master token；`/readyz`、`/healthz`
+  无需凭据。Web 看板与其余 `/api/*` 已移除。新增接口时先想清楚属于哪一档、按什么身份过滤。
 - **限流豁免与代理地址**：`/healthz` 与 `/readyz` 不参与限流（外部监控高频轮询会被 429 误判）；
   `/metrics` 与业务接口一样受限流。`RATE_LIMIT_PER_MINUTE=0` 时整体关闭限流（仅本地调试）。
   `TRUST_PROXY=1` 仅在 socket 对端为回环/私网地址时采信 `X-Forwarded-For`，并取最右侧非私网 IP。
@@ -196,13 +183,14 @@ CI（`.github/workflows/ci.yml`）在 Node 22.16.0、22 与 24 上按此顺序�
   否则判不可信（等长覆盖/拷回/截断都会失效；中间页坏块只有 `deep` 开库能发现）。
   `backupStatus` 三档口径：默认不读任何文件返回 `null`；`{verifyLatest:true}` 先信旁车
   （size/mtime/指纹吻合才算可信），旁车缺失/不可信才回退开库；`{sidecar:true}` 零开库只读旁车
-  （状态页/`/metrics` 用；`sidecarState` 给 trusted/untrusted/missing，metrics 输出 2/1/0 三态）；
+  （`/metrics` 用；`sidecarState` 给 trusted/untrusted/missing，metrics 输出 2/1/0 三态）；
   `{deep:true}` 强制开库（`doctor --live` 用，能发现「旁车说好、库其实坏了」）。prune 删旧备份
   连带删旁车，并清理孤儿旁车与过期的 `.verified.tmp-*`。同秒撞名时 `runBackup` 顺延 1s 换名
   重试（最多 5 次），绝不覆盖已有备份。
 - **停机收敛**：`stop()` 先 `inFlightHttp.close()` 拒绝新请求（keep-alive 上的新请求回 503），
   再依次等 onStart / job / 僵尸 / **在途 HTTP/MCP 请求（8s 上界）** / drain，最后才 `db.close()`。
-  `src/core/inflight.ts` 是这套在途追踪的纯逻辑（begin/waitForIdle/close），可单测；
+  `src/core/inflight.ts` 是这套在途追踪的纯逻辑（begin/waitForIdle/close）与统一的 `waitWithTimeout`
+  工具函数（不 `.unref()` 且 `finally` 里 `clearTimeout`），可单测；
   MCP 请求按 handler Promise 追踪（工具执行本身），**`GET /mcp` 独立 SSE 长连接不进入 `inFlightHttp`**，
   停机时先通过 `closeStandaloneSSEStream()` 主动关闭，再调用 `waitForIdle` —— 否则每次停机
   都会被挂着的 SSE 白等满上界。
@@ -244,28 +232,32 @@ CI（`.github/workflows/ci.yml`）在 Node 22.16.0、22 与 24 上按此顺序�
   `recheckCrossYearOccurrences` 复核该窗口 pending 行（误判作废、漏掉的回退重物化，每进程每个
   下一年度一次）。`holiday {view:"month"}` 已通过 `monthMissingYears`（基于 `holidayYearsNeedingData`）
   覆盖月度所需跨年年度（含 `rows.length > 0` 时的部分跨年缺失提示）。
-- **工具参数契约**（P2-20 / P2-21）：7 个 action 参数化工具（`air_quality` 仅收 `city`、无 `action`）的规范参数名是 `action`，其中 `weather`/`holiday` 保留 `view` 兼容
-  别名（两者都传且冲突要明确报错）；`air_quality` 与 `weather {action:"air"}` 共用同一个 `airView()`。
-  与当前 action 无关的字段**显式拒绝**（`未知字段: X（action=Y 不接受）`，bookkeeping 与 notify
-  两侧逐字一致），不再静默忽略；两条既有更具体文案（export 的 from/to、update 的 ledger_id）保留。
+- **工具参数契约**：全部 7 个工具（`weather`/`holiday`/`schedule`/`ledger`/`expense`/`bill`/`notify`，
+  冗余的 `air_quality` 已移除，空气质量统一走 `weather {action:"air"}`）均以 `action` 为规范名，
+  其中 `weather`/`holiday` 保留 `view` 兼容别名（两者都传且冲突要明确报错）；出行计划使用语义明确的
+  `travel_set`/`travel_clear`/`travel_show`。全部 7 个工具的每个 action 都配了 `fields` 白名单，
+  与当前 action 无关的字段**显式拒绝**（`未知字段: X（action=Y 不接受）`），不再静默忽略。
   分发统一走 `src/core/action-tool.ts` 的 `defineActionTool({ actions: { <名>: { fields, requires,
   group, handler } } })`：action/view 别名与冲突、未知 action、未知字段、必填校验与 action 枚举
   都由它生成，文案只在该文件定义（`unknownFieldMessage` / `unknownActionMessage`），模块里不得再
-  手写这些字面量。weather/holiday 开 `viewAlias` 且不设 `fields`（不做未知字段校验，保持现状）；
-  bookkeeping/notify/schedule/bills 设 `fields`（`bills` 现已迁至 `defineActionTool`）。
+  手写这些字面量。
   **未知字段能到 handler 的前提**：`registry.invokeTool` 与 MCP 的 `registerTool` 都必须用
   `z.object(shape).passthrough()`。zod 默认 strip 会在校验阶段把多余键吃掉，白名单就成了死代码
   （2026-11-04 实测：MCP 与 invokeTool 两条路径都吃掉，只有直接调 handler 的测试能过）。
   改这两处注册逻辑时要连带跑 `tests/registry.test.ts` 的「invokeTool 的参数透传口径」。
-- **一次性待办过期收尾**（2026-11-19）：`expireStaleOnceTodos`（`src/modules/schedule/fire.ts`）
-  在每次 tick 里把「`kind=todo` + 公历 + 无循环 + 无 `escalation` + `start_date < 今天` + 已无 pending
-  发生」的日程置 `cancelled`（软删态，可改日期 + 置 active 复活）。**不要改成 `done`**：update 拒绝
-  「已完成的待办重新激活」，done 会让用户再也捡不回来。有 pending（snooze/延后）、截止型、
-  非 todo、农历一次性（`start_date` 为 NULL）一律不碰。
+- **分类字典分范围存储**：家庭账本（`owner_profile_id IS NULL`）共用存储在 `meta.household_expense_categories`
+  的家庭共享分类字典（不污染 `profiles` 表与 `listProfiles()`）；个人账本（`owner_profile_id IS NOT NULL`）
+  使用该 Profile 私有 `settings.expense_categories`。`expense` 与 `bill` 均按账本归属（`categoryScopeForLedger`）
+  归一分类。
+- **一次性待办次日跟进与过期收尾**：`followupYesterdayOnceTodos` 与 `expireStaleOnceTodos`（`src/modules/schedule/fire.ts`）
+  在每次 tick 中运行：公历一次性待办（无循环、无 `escalation`）若当日（D）未完成，次日（D+1）仍保持
+  `active`，并在 **09:00 主动推送一次**「昨天『XXX』做完了吗？」（写入 `notified` 发生，用户直接回复即可走
+  `complete {recent:true}`）；若过了次日仍未处理且无待发 pending，则在再下一天（D+2，即 `start_date < yesterday`）
+  置为 `cancelled`（软删态，可改日期 + 置 active 复活）。有 pending（snooze/延后）、截止型、非 todo、
+  农历一次性（`start_date` 为 NULL）一律不碰。
 - **`doctor --live` 的「过期一次性日程」检查**（N-1）：`recurrence_json IS NULL AND calendar='solar'
-  AND start_date < 今天 AND status='active'` 的行报 warn（列 id/profile/title + 收尾指引），
-  用独立只读连接查（不升级 schema、不写库、不 fail）。自动收尾只覆盖上面那类 todo，
-  这项检查留着兜底截止型/非 todo/农历一次性。
+  AND start_date < 昨天 AND status='active'` 的行报 warn（列 id/profile/title + 收尾指引），
+  用独立只读连接查（不升级 schema、不写库、不 fail）。
 - `npm run db:cleanup:preview` 是**零业务删除**预演（打开旧库时仍可能执行附加式 schema
   升级，因此不保证零写入）：occurrence 清理 job（每日 04:30）与保留策略
   （通知/已取消日程/审计日志，每日 04:50）会删掉哪些行——改清理规则前先用它。

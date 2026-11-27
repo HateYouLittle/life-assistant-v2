@@ -316,7 +316,8 @@ function scheduleList(args: Record<string, unknown>, ctx: ToolContext): ToolResu
   const db = ctx.db;
   const status = (args.status as string) ?? "active";
   const limit = (args.limit as number) ?? 20;
-  const rows = listSchedules(db, ctx.profileId, status, limit);
+  const match = args.match === undefined || args.match === null ? undefined : String(args.match);
+  const rows = listSchedules(db, ctx.profileId, status, limit, match);
   return okJson({
     日程: rows.map((row) => rowWithPendingOccurrences(db, row)),
     数量: rows.length,
@@ -329,6 +330,7 @@ function scheduleUpdate(args: Record<string, unknown>, ctx: ToolContext): ToolRe
   if (id === undefined) return fail("update 需要 id");
   const patch = buildPartial(args);
   if (args.status !== undefined) {
+    if (args.status === "all") return fail("update 的 status 只能是 active / done / cancelled");
     const status = args.status as ScheduleRow["status"];
     if (status === "active" || status === "done" || status === "cancelled") patch.status = status;
   }
@@ -490,7 +492,7 @@ const PATCH_FIELDS = [
 const scheduleDispatch = defineActionTool({
   actions: {
     add: { fields: [...PATCH_FIELDS, "request_id"], handler: scheduleAdd },
-    list: { fields: ["status", "limit"], handler: scheduleList },
+    list: { fields: ["status", "limit", "match"], handler: scheduleList },
     update: { fields: ["id", ...PATCH_FIELDS, "status"], handler: scheduleUpdate },
     complete: {
       fields: ["id", "occurrence_key", "all", "match", "recent", "date"],
@@ -520,7 +522,7 @@ registerModule({
         "Profile 私有日程：待办/生日/纪念日，支持公历与农历（闰月策略、腊月三十顺延）、循环（每天/每周/每月/每年 + until/count）、按法定工作日/节假日重复、多级提醒与到点重发。" +
         "带 escalation 的待办即「截止型日程」：到达截止时刻后按阶梯依次重发升级提醒（逾期越久提醒越频繁），直到 complete；阶梯首元素固定为 0（截止时刻本身），且仅 kind=todo 可设；设置 escalation 后 resend_minutes 被忽略（不再产生到点重发）。" +
         "action=add 创建（calendar=lunar 时需 lunar_month/lunar_day 且按年循环；生日/纪念日默认按年循环；可选 request_id 幂等键，重试不会重复创建）；" +
-        "list 查询（每行「待办发生」给出可用的 occurrence_key）；update 修改（escalation 传 [] 清除阶梯）；" +
+        "list 查询（支持 status=active/done/cancelled/all 与 match 关键词检索标题/备注；每行「待办发生」给出可用的 occurrence_key）；update 修改（escalation 传 [] 清除阶梯）；" +
         "complete 完成：一次性日程直接完成；循环日程必须带 occurrence_key 只完成该次，结束整个系列请显式传 all=true；" +
         "用户口头说某事做完了时，优先用 complete + match（关键词）或 recent:true（只说「交了/搞定了」时）由服务端定位，不必先 list；" +
         "snooze 推迟单次提醒（minutes 或 until）；skip 跳过单次发生（循环系列继续；一次性待办则跳过并结束该待办，回执的「状态」为 done）；delete 删除；upcoming 查即将提醒。",
@@ -574,9 +576,9 @@ registerModule({
           .describe("待办到点后 N 分钟重发一次，默认 0；设置 escalation 时被忽略"),
         escalation: scheduleEscalationInput,
         status: z
-          .enum(["active", "done", "cancelled"])
+          .enum(["active", "done", "cancelled", "all"])
           .optional()
-          .describe("list 过滤 / update 修改"),
+          .describe("list 过滤（all 含全部状态）/ update 修改（仅 active/done/cancelled）"),
         limit: z.number().int().min(1).max(100).optional(),
         occurrence_key: z
           .string()
@@ -594,7 +596,7 @@ registerModule({
           .max(60)
           .optional()
           .describe(
-            "complete 按描述完成（不传 id）：标题/备注关键词，如「巡检」「话费」；在 date（缺省今天）那天的未完成发生里定位，唯一则直接完成，多个返回候选，已完成返回「已处理」",
+            "list 按标题/备注关键词筛选；complete 按描述完成（不传 id）：标题/备注关键词，如「巡检」「话费」，在 date（缺省今天）那天的未完成发生里定位，唯一则直接完成，多个返回候选，已完成返回「已处理」",
           ),
         recent: z
           .boolean()

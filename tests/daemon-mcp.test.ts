@@ -359,22 +359,22 @@ describe("/mcp 鉴权", () => {
     }
   });
 
-  it("探针豁免只认精确路径：/healthz/../api/status 不能绕过限流", async () => {
-    // 本轮修复的回归：Hono 会把 `/healthz/../api/status` 归一化到真实路由，但旧实现用
+  it("探针豁免只认精确路径：/healthz/../api/jobs 不能绕过限流", async () => {
+    // 本轮修复的回归：Hono 会把 `/healthz/../api/jobs` 归一化到真实路由，但旧实现用
     // `req.url.startsWith("/healthz")` 判断豁免，于是整段跳过限流（公网可无限打业务接口）。
     const harness = await startHarness({ RATE_LIMIT_PER_MINUTE: "2" });
     try {
       const bypass: number[] = [];
       for (let i = 0; i < 4; i += 1) {
-        bypass.push(await rawGet(harness.port, "/healthz/../api/status"));
+        bypass.push(await rawGet(harness.port, "/healthz/../api/jobs"));
       }
       assert.deepEqual(
         bypass,
         [401, 401, 429, 429],
-        `归一化后命中 /api/status，必须受限流：${bypass.join(",")}`,
+        `归一化后命中 /api/jobs，必须受限流：${bypass.join(",")}`,
       );
       // 编码形态（`%2e%2e`）同样不能绕过（此时 IP 桶已耗尽）
-      const encoded = await rawGet(harness.port, "/healthz/%2e%2e/api/status");
+      const encoded = await rawGet(harness.port, "/healthz/%2e%2e/api/jobs");
       assert.equal(encoded, 429, "编码后的 .. 也必须受限流");
       // 精确探针路径仍然豁免（即使桶已耗尽）
       const probes: number[] = [];
@@ -396,7 +396,7 @@ describe("双层限流与鉴权失败日志", () => {
     try {
       const statuses: number[] = [];
       for (let i = 0; i < 3; i += 1) {
-        const res = await fetch(`http://127.0.0.1:${harness.port}/api/status`, {
+        const res = await fetch(`http://127.0.0.1:${harness.port}/api/jobs`, {
           headers: { Authorization: `Bearer fake-${i}-${"x".repeat(40)}` },
         });
         await res.text();
@@ -420,7 +420,7 @@ describe("双层限流与鉴权失败日志", () => {
       logs.push(args.map(String).join(" "));
     };
     try {
-      const res = await fetch(`http://127.0.0.1:${harness.port}/api/%1B[2J%1B[31mRED`, {
+      const res = await fetch(`http://127.0.0.1:${harness.port}/api/jobs`, {
         headers: { "X-Forwarded-For": "203.0.113.9" },
       });
       assert.equal(res.status, 401);
@@ -429,7 +429,7 @@ describe("双层限流与鉴权失败日志", () => {
       console.error = original;
       await harness.close();
     }
-    const line = logs.find((l) => l.includes("鉴权失败: /api/")) ?? "";
+    const line = logs.find((l) => l.includes("鉴权失败: /api/jobs")) ?? "";
     assert.ok(line !== "", `应记录鉴权失败日志：${logs.join("\n")}`);
     assert.match(line, /from 127\.0\.0\.1/, `来源应是 socket 地址：${line}`);
     assert.ok(!line.includes("203.0.113.9"), `TRUST_PROXY=0 时 XFF 不得进入日志：${line}`);
@@ -445,12 +445,12 @@ describe("双层限流与鉴权失败日志", () => {
     };
     const sig = "a".repeat(64);
     try {
-      // 状态页支持 ?token= 引导：URL 里带 master token 时，被限流也不能把原文写进日志
-      const url = `http://127.0.0.1:${harness.port}/api/status?token=${TOKEN}&view=2`;
-      const first = await fetch(url);
+      // 即便调用方误把 token 拼进 URL，被限流时也不得把原文写进日志
+      const url = `http://127.0.0.1:${harness.port}/api/jobs?token=${TOKEN}&view=2`;
+      const first = await fetch(url, { headers: { Authorization: `Bearer ${TOKEN}` } });
       assert.equal(first.status, 200);
       await first.text();
-      const second = await fetch(url);
+      const second = await fetch(url, { headers: { Authorization: `Bearer ${TOKEN}` } });
       assert.equal(second.status, 429);
       await second.text();
       // 签名类 query（sig）同理（IP 桶已耗尽，这一条也必然被限流）
@@ -463,7 +463,7 @@ describe("双层限流与鉴权失败日志", () => {
       console.error = original;
       await harness.close();
     }
-    const line = logs.find((l) => l.includes("已限流") && l.includes("/api/status")) ?? "";
+    const line = logs.find((l) => l.includes("已限流") && l.includes("/api/jobs")) ?? "";
     assert.ok(line !== "", `应记录限流日志：${logs.join("\n")}`);
     assert.ok(line.includes("token=***"), `敏感 query 参数应打码：${line}`);
     assert.ok(!line.includes(TOKEN), `日志不得含 token 原文：${line}`);
@@ -608,14 +608,14 @@ describe("双层限流与鉴权失败日志", () => {
     try {
       // 从 IP 1.1.1.1 用匿名请求打满 IP 桶
       for (let i = 0; i < 2; i += 1) {
-        const r = await fetch(`http://127.0.0.1:${harness.port}/api/status`, {
+        const r = await fetch(`http://127.0.0.1:${harness.port}/api/jobs`, {
           headers: { "X-Forwarded-For": "1.1.1.1" },
         });
         assert.equal(r.status, 401);
         await r.text();
       }
       // IP 1.1.1.1 第 3 次带合法 token → 被 IP 桶拒绝（429），不应扣减 token 桶
-      const blocked = await fetch(`http://127.0.0.1:${harness.port}/api/status`, {
+      const blocked = await fetch(`http://127.0.0.1:${harness.port}/api/jobs`, {
         headers: { "X-Forwarded-For": "1.1.1.1", Authorization: `Bearer ${TOKEN}` },
       });
       assert.equal(blocked.status, 429);
@@ -625,7 +625,7 @@ describe("双层限流与鉴权失败日志", () => {
 
       // 同一 token 从新 IP 2.2.2.2 仍应有完整的 2 次配额
       for (let i = 0; i < 2; i += 1) {
-        const okRes = await fetch(`http://127.0.0.1:${harness.port}/api/status`, {
+        const okRes = await fetch(`http://127.0.0.1:${harness.port}/api/jobs`, {
           headers: { "X-Forwarded-For": "2.2.2.2", Authorization: `Bearer ${TOKEN}` },
         });
         assert.equal(okRes.status, 200, `第 ${i + 1} 次不应被 1.1.1.1 的拒绝扣光 token 桶`);

@@ -182,12 +182,12 @@ describe("分类字典：normalizeCategory 归一规则", () => {
 });
 
 describe("分类字典：add / update 落库归一", () => {
-  it("add 命中别名/标准名时落标准名；未知分类保持自由文本；缺省仍是「其他」", () => {
+  it("add 命中家庭共享别名/标准名时落标准名；未知分类保持自由文本；缺省仍是「其他」", () => {
     const env = makeTestEnv();
     const t = tools(env);
     try {
       const ledgerId = createLedgerId(t, "日常");
-      setCategoryDictionary(env.db, "default", { 餐饮: ["吃饭", "外卖"] });
+      setCategoryDictionary(env.db, null, { 餐饮: ["吃饭", "外卖"] });
 
       assert.equal(addExpense(t, ledgerId, { category: "吃饭" }).已记账.分类, "餐饮");
       assert.equal(addExpense(t, ledgerId, { category: "外卖" }).已记账.分类, "餐饮");
@@ -214,7 +214,7 @@ describe("分类字典：add / update 落库归一", () => {
     const t = tools(env);
     try {
       const ledgerId = createLedgerId(t, "编辑归一");
-      setCategoryDictionary(env.db, "default", { 餐饮: ["吃饭"] });
+      setCategoryDictionary(env.db, null, { 餐饮: ["吃饭"] });
       const added = addExpense(t, ledgerId, { category: "娱乐" });
 
       const updated = JSON.parse(
@@ -258,7 +258,7 @@ describe("分类字典：add / update 落库归一", () => {
         category: "吃饭",
         date: "2026-01-10",
       });
-      setCategoryDictionary(env.db, "default", { 餐饮: ["吃饭"] });
+      setCategoryDictionary(env.db, null, { 餐饮: ["吃饭"] });
       const row = env.db.prepare("SELECT category FROM expenses WHERE id = 'old'").get() as {
         category: string;
       };
@@ -268,17 +268,42 @@ describe("分类字典：add / update 落库归一", () => {
     }
   });
 
-  it("跨 Profile：A 的别名不影响 B 写入", () => {
+  it("跨 Profile：家庭账本共享分类字典，个人账本保持各自私有", () => {
     const env = makeTestEnv();
     const owner = tools(env);
     const partner = tools(env, "partner");
     try {
-      const ledgerId = createLedgerId(owner, "家庭账本");
-      setCategoryDictionary(env.db, "default", { 餐饮: ["吃饭"] });
-      const mine = addExpense(owner, ledgerId, { category: "吃饭" });
-      const theirs = addExpense(partner, ledgerId, { category: "吃饭" });
-      assert.equal(mine.已记账.分类, "餐饮");
-      assert.equal(theirs.已记账.分类, "吃饭", "B 没有字典，保持自由文本");
+      const familyId = createLedgerId(owner, "家庭账本");
+      const ownerPersonal = createLedgerId(owner, "A私房", true);
+      const partnerPersonal = createLedgerId(partner, "B私房", true);
+
+      // A 维护家庭共享别名 → B 写家庭账本同样归一成「餐饮」
+      owner.expense({ action: "category_alias", category: "餐饮", alias: "吃饭" });
+      assert.equal(addExpense(owner, familyId, { category: "吃饭" }).已记账.分类, "餐饮");
+      assert.equal(
+        addExpense(partner, familyId, { category: "吃饭" }).已记账.分类,
+        "餐饮",
+        "家庭账本必须全家共用共享分类字典",
+      );
+
+      // A 维护个人私有别名 → 只影响 A 的个人账本，不影响家庭账本与 B 的个人账本
+      owner.expense({
+        action: "category_alias",
+        category: "独享零食",
+        alias: "奶茶",
+        personal: true,
+      });
+      assert.equal(addExpense(owner, ownerPersonal, { category: "奶茶" }).已记账.分类, "独享零食");
+      assert.equal(
+        addExpense(partner, partnerPersonal, { category: "奶茶" }).已记账.分类,
+        "奶茶",
+        "B 的个人账本不受 A 个人字典影响",
+      );
+      assert.equal(
+        addExpense(owner, familyId, { category: "奶茶" }).已记账.分类,
+        "奶茶",
+        "家庭账本不受个人字典影响",
+      );
     } finally {
       cleanupTestEnv(env);
     }
@@ -292,7 +317,8 @@ describe("分类字典：category_alias 工具", () => {
     try {
       const first = JSON.parse(
         text(t.expense({ action: "category_alias", category: "餐饮", alias: "吃饭" })),
-      ) as { 分类: { 名称: string; 别名: string[] }; 说明: string };
+      ) as { 范围: string; 分类: { 名称: string; 别名: string[] }; 说明: string };
+      assert.equal(first.范围, "家庭");
       assert.equal(first.分类.名称, "餐饮");
       assert.deepEqual(first.分类.别名, ["吃饭"]);
       assert.match(first.说明, /别名/);
@@ -344,8 +370,8 @@ describe("分类字典：category_alias 工具", () => {
       }
       // 缺参数
       assert.equal(t.expense({ action: "category_alias", category: "餐饮" }).isError, true);
-      // 失败不得污染字典
-      assert.deepEqual(getCategoryDictionary(env.db, "default"), { 餐饮: ["吃饭"] });
+      // 失败不得污染家庭共享字典
+      assert.deepEqual(getCategoryDictionary(env.db, null), { 餐饮: ["吃饭"] });
     } finally {
       cleanupTestEnv(env);
     }
@@ -383,7 +409,7 @@ describe("分类字典：category_alias 工具", () => {
         remove: true,
       });
       assert.notEqual(ghost.isError, true);
-      assert.deepEqual(getCategoryDictionary(env.db, "default"), { 餐饮: ["外卖"] });
+      assert.deepEqual(getCategoryDictionary(env.db, null), { 餐饮: ["外卖"] });
     } finally {
       cleanupTestEnv(env);
     }
@@ -391,7 +417,7 @@ describe("分类字典：category_alias 工具", () => {
 });
 
 describe("分类字典：expense {action:'categories'} 视图", () => {
-  it("字典为空时列出近 90 天实际用过的分类（当前 Profile 可见账本）", () => {
+  it("字典为空时列出近 90 天实际用过的家庭账本分类", () => {
     const env = makeTestEnv();
     const t = tools(env);
     try {
@@ -409,9 +435,11 @@ describe("分类字典：expense {action:'categories'} 视图", () => {
       });
 
       const view = JSON.parse(text(t.expense({ action: "categories" }))) as {
+        范围: string;
         分类: { 名称: string; 别名: string[]; 近90天笔数: number; 近90天金额: string }[];
         说明: string;
       };
+      assert.equal(view.范围, "家庭");
       assert.deepEqual(
         view.分类.map((row) => [row.名称, row.近90天笔数, row.近90天金额]),
         [
@@ -421,7 +449,7 @@ describe("分类字典：expense {action:'categories'} 视图", () => {
         "按金额降序；只统计近 90 天",
       );
       assert.ok(view.分类.every((row) => row.别名.length === 0));
-      assert.match(view.说明, /尚未建立分类别名/);
+      assert.match(view.说明, /尚未建立.*分类别名/);
     } finally {
       cleanupTestEnv(env);
     }
@@ -432,7 +460,7 @@ describe("分类字典：expense {action:'categories'} 视图", () => {
     const t = tools(env);
     try {
       const ledgerId = createLedgerId(t, "字典统计");
-      setCategoryDictionary(env.db, "default", { 餐饮: ["吃饭", "外卖"], 交通: [] });
+      setCategoryDictionary(env.db, null, { 餐饮: ["吃饭", "外卖"], 交通: [] });
       // 历史数据（字典建立前）以别名形式落库，也要计入标准名
       seedExpense(env, {
         id: "h1",
@@ -472,7 +500,7 @@ describe("分类字典：expense {action:'categories'} 视图", () => {
     }
   });
 
-  it("统计只覆盖当前 Profile 可见账本：别人的个人账本不出现", () => {
+  it("家庭与个人分类视图隔离：默认只看家庭账本，personal=true 只看自己的个人账本", () => {
     const env = makeTestEnv();
     const owner = tools(env);
     const partner = tools(env, "partner");
@@ -502,18 +530,30 @@ describe("分类字典：expense {action:'categories'} 视图", () => {
         date: localDay(0),
       });
 
-      const mineView = JSON.parse(text(owner.expense({ action: "categories" }))) as {
+      const familyView = JSON.parse(text(owner.expense({ action: "categories" }))) as {
         分类: { 名称: string }[];
       };
-      const names = mineView.分类.map((row) => row.名称);
-      assert.deepEqual(names.sort(), ["家庭分类", "我的分类"].sort());
+      assert.deepEqual(
+        familyView.分类.map((row) => row.名称),
+        ["家庭分类"],
+      );
 
-      const partnerView = JSON.parse(text(partner.expense({ action: "categories" }))) as {
-        分类: { 名称: string }[];
-      };
-      const partnerNames = partnerView.分类.map((row) => row.名称);
-      assert.ok(partnerNames.includes("家庭分类"), "家庭账本对所有人可见");
-      assert.ok(!partnerNames.includes("我的分类"), "别人的个人账本不得出现");
+      const minePersonalView = JSON.parse(
+        text(owner.expense({ action: "categories", personal: true })),
+      ) as { 范围: string; 分类: { 名称: string }[] };
+      assert.equal(minePersonalView.范围, "个人");
+      assert.deepEqual(
+        minePersonalView.分类.map((row) => row.名称),
+        ["我的分类"],
+      );
+
+      const partnerPersonalView = JSON.parse(
+        text(partner.expense({ action: "categories", personal: true })),
+      ) as { 分类: { 名称: string }[] };
+      assert.deepEqual(
+        partnerPersonalView.分类.map((row) => row.名称),
+        ["对方的分类"],
+      );
     } finally {
       cleanupTestEnv(env);
     }

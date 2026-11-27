@@ -225,12 +225,27 @@ export function listSchedules(
   profileId: string,
   status: string,
   limit: number,
+  match?: string,
 ): ScheduleRow[] {
+  const where = ["profile_id = ?"];
+  const params: (string | number)[] = [profileId];
+  if (status !== "all") {
+    where.push("status = ?");
+    params.push(status);
+  }
+  const q = match?.trim() ?? "";
+  if (q !== "") {
+    where.push(
+      "(instr(lower(title), lower(?)) > 0 OR instr(lower(COALESCE(note, '')), lower(?)) > 0)",
+    );
+    params.push(q, q);
+  }
+  params.push(limit);
   return db
     .prepare(
-      "SELECT * FROM schedules WHERE profile_id = ? AND status = ? ORDER BY COALESCE(next_run_at, created_at) LIMIT ?",
+      `SELECT * FROM schedules WHERE ${where.join(" AND ")} ORDER BY COALESCE(next_run_at, created_at) LIMIT ?`,
     )
-    .all(profileId, status, limit) as unknown as ScheduleRow[];
+    .all(...params) as unknown as ScheduleRow[];
 }
 
 /** 是否存在 pending 的 occurrence；不按时间过滤（过期的 pending 也算存在）。走 (schedule_id, status) 索引 */

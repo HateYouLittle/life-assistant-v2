@@ -166,6 +166,26 @@ describe("P2-20② holiday action/view 兼容", () => {
       cleanupTestEnv(env);
     }
   });
+
+  it("字段白名单：拒绝当前 action 不接受的多余字段", async () => {
+    const env = makeTestEnv();
+    try {
+      seed2026(env);
+      const cases: Array<[Record<string, unknown>, string, string]> = [
+        [{ action: "next", month: "2026-01" }, "month", "next"],
+        [{ action: "next", date: "2026-01-01" }, "date", "next"],
+        [{ action: "month", month: "2026-01", date: "2026-01-01" }, "date", "month"],
+        [{ action: "is_workday", date: "2026-01-01", month: "2026-01" }, "month", "is_workday"],
+      ];
+      for (const [args, field, action] of cases) {
+        const result = await holidayTool(args, ctxOf(env));
+        assert.equal(isErrorOf(result), true, `${JSON.stringify(args)} 应拒绝`);
+        assert.equal(textOf(result), `错误：未知字段: ${field}（action=${action} 不接受）`);
+      }
+    } finally {
+      cleanupTestEnv(env);
+    }
+  });
 });
 
 describe("P2-25 补充：未知文案点名真正缺失的年度", () => {

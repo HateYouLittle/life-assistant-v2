@@ -12,7 +12,7 @@ read_when:
 
 # Life Assistant
 
-工具前缀 `mcp_life_assistant_`：`weather`、`air_quality`、`holiday`、`schedule`、`ledger`、`expense`、`bill`、`notify`。参数名统一用 `action`。
+工具前缀 `mcp_life_assistant_`：`weather`、`holiday`、`schedule`、`ledger`、`expense`、`bill`、`notify`（共 7 个工具）。参数名统一用 `action`。
 
 ## 通用规则
 
@@ -30,9 +30,9 @@ read_when:
 | 今天/现在天气怎么样 | `weather {action:"current"}` |
 | 这几天/周末天气 | `weather {action:"forecast"}`（`days` 只能 3 或 7） |
 | 有没有预警 | `weather {action:"alert"}` |
-| 空气怎么样 | `air_quality` |
+| 空气怎么样 | `weather {action:"air"}` |
 | 我住在上海 | `weather {action:"locate", city:"上海"}` |
-| 下周去成都出差 | `weather {action:"set", city:"成都", start, end}`；`show`/`clear` 查看或取消 |
+| 下周去成都出差 | `weather {action:"travel_set", city:"成都", start, end}`；`travel_show`/`travel_clear` 查看或取消 |
 
 - `city` 可省略，服务端按「出行计划 > 已设位置 > 默认城市」解析。
 - 转述时带上回执里的「更新时间 / 数据获取时间」。配额用尽或没配 key 时如实说明，不要编数据。
@@ -67,8 +67,9 @@ read_when:
 
 **一次性待办过期会自动收尾**：
 
-- 过了当天仍未处理、且已经没有任何待发提醒的一次性待办，服务端会把它置为 `cancelled`（作废），不再留在活跃列表里。它本来也永远不会再提醒——留着只会让列表越积越多死行。
-- 作废是**软删**：`list {status:"cancelled"}` 仍查得到。用户还想做 → `update {id, date:"<今天或以后>", status:"active"}` 复活；只把状态改回 active 会被拒绝（过期日期仍产不出提醒），必须同时改日期。
+- 一次性待办如果**当日未标记完成**，次日（D+1）仍保持 `active`，并在 **09:00 主动推送询问**「昨天『XXX』做完了吗？」。用户直接回复「做完了」→ 走 `schedule {action:"complete", recent:true}`（或 `match`）即可结单；需要改期就 `update {id, date:"<新日期>"}`。
+- 过了次日仍未处理、且没有待发提醒的一次性待办，服务端才会在再下一天（D+2）把它置为 `cancelled`（作废），不再留在活跃列表里。
+- 作废是**软删**：`list {status:"cancelled"}` 或 `list {status:"all", match:"关键词"}` 仍查得到。用户还想做 → `update {id, date:"<今天或以后>", status:"active"}` 复活；只把状态改回 active 会被拒绝（过期日期仍产不出提醒），必须同时改日期。
 
 **带后续节点的待办**（信息采集后 3 天查审核、寄出后查物流、体检后取报告这类）：
 
@@ -77,28 +78,16 @@ read_when:
 
 **核实来源（用户说「这条我没建过」「谁加的」）**
 
-- 记忆里的事实 ≠ 日程表里的记录。会话里「下周去长沙出差」只是**用户说过的一句话**；`schedules` 表里可能根本没有对应行。上一句把它说成「你的出差日程」，下一句就会被要求交出处。
-- 被问到出处先查库，只读不写：
-
-```bash
-DB="${DATA_DIR:?请设 DATA_DIR}/life-assistant.db"
-# 有 sqlite3 CLI 时：
-sqlite3 -header -column "$DB" "SELECT id,profile_id,title,note,kind,start_date,time,status,created_at FROM schedules WHERE title LIKE '%关键词%' OR note LIKE '%关键词%';"
-sqlite3 -header -column "$DB" "SELECT schedule_id,occurrence_key,event_at,due_at,status FROM occurrences WHERE event_at >= '<近 14 天>' ORDER BY event_at LIMIT 20;"
-# 机器上没有 sqlite3（如精简 VPS）时，用 Node 内置 sqlite：
-node -e 'const {DatabaseSync}=require("node:sqlite");const db=new DatabaseSync(process.argv[1],{readOnly:true});console.log(db.prepare(process.argv[2]).all())' "$DB" "SELECT id,title,start_date,status FROM schedules WHERE title LIKE '%关键词%'"
-```
-
-- **列名坑（写错就 Parse error）**：`schedules` 的备注列是 `note`，没有 `notes`；`occurrences` 用 `occurrence_key`/`event_at`/`due_at`/`status`，**没有 `date` 列**。
-- `schedules` 没有 `created_by`，来源只能靠 `created_at` + 该时间点是谁的会话；`audit_log` 表还在但**既没有写入方也没有读取接口**（历史行保留），`schedule.add` 从不记账。所以「谁建的」通常只能答到「哪个 profile、什么时间」，查不到就直说查不到，别编。
-- 表里没有这条 → 明说「这不是日程，是某次对话里你说过的计划」，并给出会话出处（`session_search` 的 `link`）。不要含糊，也不要顺手替用户补建一条。
+- 记忆里的事实 ≠ 日程表里的记录。会话里「下周去长沙出差」只是**用户说过的一句话**；日程里可能根本没有对应条目。上一句把它说成「你的出差日程」，下一句就会被要求交出处。
+- 被问到出处先用工具查：`schedule {action:"list", status:"all", match:"关键词"}`（涵盖活跃/已完成/已作废的全部状态，严格隔离在当前 Profile 内）。**不要直接执行 `sqlite3` 读写主库**。
+- 工具不记录「哪段对话触发了创建」，查不到出处就直说查不到，别编；如果工具里根本没有这条 → 明说「这不是日程，是某次对话里你说过的计划」，并给出会话出处（`session_search` 的 `link`）。不要含糊，也不要顺手替用户补建一条。
 
 ## 完成回执（最常用）
 
 用户说「好了 / 打了 / 交了 / 搞定了 / 巡检做了」，是在回复刚才的提醒，不是让你新建日程。**不要先 list 再自己挑**：
 
 1. 话里有事项关键词 → `schedule {action:"complete", match:"巡检"}`；说的是别的日子，再加 `date`。
-2. 只说「好了」→ `schedule {action:"complete", recent:true}`，匹配**今天**已推送、还没处理的提醒。不要反问用户指哪件。
+2. 只说「好了」→ `schedule {action:"complete", recent:true}`，匹配**今天**已推送、还没处理的提醒（含次日 09:00 主动跟进询问的昨天一次性待办）。不要反问用户指哪件。
 3. 对话里有 `[Webhook delivery: life-…]` 开头的提醒原文时，用它的标题作 `match`。
 
 按回执的 `结果` 回复用户：
@@ -108,18 +97,7 @@ node -e 'const {DatabaseSync}=require("node:sqlite");const db=new DatabaseSync(p
 - `已处理` → 之前已经标记过了。
 - `未找到` → **先分两种**，别默认当成「没这件事」：
   - 那天确实没这回事 → 如实说没找到，可以问要不要新建，但不要擅自 `add`。
-  - 隔天才补回执 → 那次发生早被 tick 自动作废成 `cancelled`（循环待办按**次**作废、一次性待办整条作废，见 `expireStaleRecurringTodos` / `expireStaleOnceTodos`），工具不再接受勾选。**周期账提醒（`bill`）** 不要手工改库，直接走 `bill {action:"pay", id, date:"YYYY-MM-DD"}` 补入账并完成该期；普通待办则不要重建成新日程（会变成两条），改库补记时加 `.timeout 5000` 并注意 daemon 为单写者且会绕过业务钩子，改完把「改了几行 + 复核结果」告诉用户，**别说成是工具勾的**：
-
-```bash
-DB="${DATA_DIR:?请设 DATA_DIR}/life-assistant.db"
-# 1) 先按日期找到 schedule_id 与当前状态（没装 sqlite3 的机器用上面「核实来源」里的 node 写法）
-sqlite3 -header -column -cmd ".timeout 5000" "$DB" "SELECT schedule_id,occurrence_key,status FROM occurrences WHERE occurrence_key LIKE '2026-11-18%' ORDER BY occurrence_key;"
-# 2) 把那天作废的行补成 done（循环系列只动那几次，不碰其余发生）
-sqlite3 -cmd ".timeout 5000" "$DB" "UPDATE occurrences SET status='done' WHERE schedule_id='<id>' AND occurrence_key LIKE '<那天>%' AND status='cancelled'; SELECT changes();"
-```
-
-  一次性待办还要把 `schedules` 那行的 `status` 从 `cancelled` 改成 `done`（它已无后续发生）。
-  改库前先确认没有别的写操作正在跑（最好停服或确认无定时任务写库冲突）；改完紧接一条只读查询复核，别只信 `SELECT changes()`。
+  - 多日前已自动作废 → 先用 `schedule {action:"list", status:"all", match:"关键词"}` 确认状态。**周期账提醒（`bill`）**直接走 `bill {action:"pay", id, date:"YYYY-MM-DD"}` 补入账并完成该期；已作废的一次性待办如果用户想重新做，用 `update {id, date:"<新日期>", status:"active"}` 复活；若只是补说「早就做完了」，直接告知该项已于过期后自动作废，无需重复处理。**不要手工执行 `sqlite3` 改库**。
 
 「推迟半小时 / 晚点提醒」→ 用同一个 `id` 调 `snooze {minutes:30}`；「这次不做了」→ `skip`。
 日常回执**永远不要**用 `all:true`，它会结束整个系列。
@@ -142,21 +120,21 @@ sqlite3 -cmd ".timeout 5000" "$DB" "UPDATE occurrences SET status='done' WHERE s
 2. **账户间转账不进 expense**：零花卡→储蓄卡这类挪钱不是花销，记进去会让当月支出虚增。转账按本机约定的另一个账本/表格记（见本机 overlay），不要硬塞进 `expense`。
 3. **金额与名字对不上时不要瞎配对**：用户一句报多笔时，名字少于金额就合成一笔、把每个金额原样写进备注（如「5 笔：24.3+27.1+…」），并说明可以拆；绝不自己编哪笔是什么。
 4. **日期按上下文推定，并明说可改**：成段补记时记到最近的上下文那天，回一句「先按 X 日记的，若是另一天我改」，不要为此反问一轮。
-5. **分类沿用既有账本**，不造新类；拿不准先 `categories` 看近 90 天用过什么。
+5. **分类沿用既有账本**，不造新类；拿不准先 `expense {action:"categories"}` 看家庭共享分类字典与近 90 天用量（个人账本传 `personal:true` 查看/维护个人私有字典）。
 6. **记完给一句小计**（当日合计、行程合计）；不点评用户买了什么、贵不贵，除非用户主动问。
 
 ## 周期账（话费、会员、物业费）
 
 - 「每月交话费 50，提醒我」→ `bill {action:"add", name:"话费", amount:50, category:"通讯", date:"<下次到期日>"}`。不要另建日程。
 - 到期会推「该交话费了」。用户回「交了」→ `bill {action:"pay", match:"话费"}`，这一步同时完成提醒并入账；同一期重复调用只记一笔。
-- 停用和恢复用 `pause`/`resume`，历史入账不受影响。
+- 改金额/到期日/周期/提醒时刻/提醒开关用 `update`；停用和恢复用 `pause`/`resume`（若关联提醒日程被外部删除，`list` 会标注「已断开」，`resume` 或 `update {remind:true}` 可重建）；彻底删除模板用 `delete`（取消关联提醒，历史入账记录保留不动）。
 
 ## 通知
 
 - 「没收到提醒」→ 先 `notify {action:"pull"}`，再 `notify {action:"history"}` 查投递状态，失败的用 `retry`。
 - **投递状态 `sent` 不等于用户看见了**：历史里状态为 sent、尝试 1 次、无错误，只说明发出去了；人当时在外面、消息被折叠，结果一样。别拿「系统显示已发送」当解释，也别反过来说系统没发。
 - **排查没收到提醒，先 `schedule {action:"list"}` 看那条日程的 `提醒` 数组**：只有 `[0]`（当天一个点）的存量纪念日/生日，错过那一下就永远补不回来；正常应该像新建纪念日一样是多级 `[-10080,-1440,0]`（提前 7 天 / 1 天 / 当天）。发现只有单级就用 `update {id, remind_offsets:[-10080,-1440,0]}` 补成三级——这是比解释更有用的修复。
-- 「晚上别打扰」→ `notify {action:"quiet_hours", start:"23:00", end:"07:00"}`；`clear:true` 取消。
+- 「晚上别打扰」→ `notify {action:"quiet_hours", start:"23:00", end:"07:00"}`；`clear:true` 取消（取消或缩短窗口会立即唤醒被推迟的待发通知）。
 - 「不想收某类推送」→ `notify {action:"prefs", kind:"weather.alert", push:false}`。关掉后通知仍入库，pull 能取到。
 - 「测一下推送」→ `notify {action:"test"}`。
 - 备份和恢复是服务端定时任务加运维 CLI（`npm run db:backup` / `db:restore`），没有对应工具，不要说你已经执行了。
@@ -182,10 +160,8 @@ sqlite3 -cmd ".timeout 5000" "$DB" "UPDATE occurrences SET status='done' WHERE s
 ## 部署与公网（运维事实，动之前先读这节）
 
 - **部署形态**：仓库本身不假设跑在哪台机器（README 有 launchd 与 systemd 两种）；当前主实例、路径、绑定与是否绑公网**以本机 overlay 为准**，别拿旧机器的结论套新机器。
-- **反代只放行**（若该实例对外）：`/`（看板）、`/api/*`、`/readyz`、`/healthz`。`/mcp` 不对外（Streamable HTTP + SSE，要关响应缓冲并放大超时），Hermes 自己走内网/回环连；`/metrics` 只认 master token，默认不对外。
-- **已移除的公网路径**：`/quick`、`/api/quick/*`、`/calendar.ics`、`/a/<token>` 一键链接都已在 2026-11-04 删除。反代里若还留着这些路径规则应一并删掉（否则只有 404 噪音）；推送里也不再带任何外链，`PUBLIC_BASE_URL` 已无代码读取（已从 `.env` 删除）。
+- **HTTP 端点**：仅提供 `/mcp`（Streamable HTTP + SSE，供 Hermes 内网/回环直连或经 stdio 壳转发）与运维端点 `/healthz`、`/readyz`（无鉴权）、`/metrics` 与 `/api/jobs`（仅 master token）。Web 看板页面（`/` 与 `/api/status`、`/api/expenses*`、`/api/budget`、`/api/schedules`、`/api/deliveries`、`/api/holidays`）以及历史 `/quick`、`/api/quick/*`、`/calendar.ics`、`/a/<token>` 均已移除。
 - **推送**：内置通道只有 `webhook` 与 `log`。Hermes 侧可为各 profile 配置 webhook 路由（是否同步写进会话、投到哪个平台/频道、网关热重载细节及本机路由地址见本机 overlay）。
 - **改投递目标**：需同时确认网关/接收端路由配置与 life-assistant `settings` 表里该 profile 的 `push_route.url`（每次发送读库，无缓存）；不同平台适配器的隔离限制与本机路由规则见本机 overlay。
 - **验证推送**：`notify {action:"test"}` 只验当前 profile 的链；手工 curl 验证 webhook 端点需按 life-assistant 真实协议：`POST` JSON `{"event_type":"life_assistant.reminder","notification":{...}}`，附带 `X-Webhook-Timestamp`（Unix 秒）、`X-Webhook-Signature-V2`（`hex(HMAC-SHA256(secret, "${timestamp}.${body}"))`，secret 见 `PROFILE_ROUTE_SECRETS_JSON`）与 `X-Request-ID`；站点日志路径见本机 overlay。
-- **鉴权**：页面首次需 `?token=` 传一次（落 localStorage 后脱掉地址栏参数），之后靠它调 `/api/*`；master 与各 Profile token 都是完整凭据，换 `PROFILE_TOKENS_JSON` 后旧链接立即失效。
 - **数据**：`data/life-assistant.db`。`schedules` 存模板、`occurrences` 存每次发生；周期账 `recurring_bills` 只存模板，到期靠挂一条循环待办提醒，`bill pay` 一步完成并按同一期幂等；`audit_log` 是历史遗留表（无写入方、无读取接口），`schedule.add` 不记账。

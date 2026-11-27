@@ -107,14 +107,7 @@ function airTable(air: AirQuality): { columns: string[]; rows: string[][] } {
   return { columns: ["项目", "内容"], rows };
 }
 
-/** view 兼容别名的合法取值（SKILL.md 与既有调用方仍写 view，必须继续可用） */
-const WEATHER_VIEWS = ["current", "forecast", "alert", "air", "locate", "travel"] as const;
-/**
- * 空气质量视图：`weather {action|view:"air"}` 与独立工具 `air_quality` 共用**同一份**实现
- * （P2-20①）。两条入口此前是并行代码（同样的 place 解析 + requireQweather + airQuality +
- * airTable + 出行模式字段拼装），改口径要同步两处、极易漂移；现在「输出逐字一致」由
- * 「同一个函数」保证，而不是靠人工对齐。
- */
+/** 空气质量视图：`weather {action:"air"}` */
 async function airView(args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> {
   try {
     const place = await resolveToolPlace(ctx, args.city as string | undefined);
@@ -130,41 +123,56 @@ async function airView(args: Record<string, unknown>, ctx: ToolContext): Promise
   }
 }
 
-/** travel：出行计划的 set/clear/show（只写该 Profile 的 settings.travel_plan，不新增表） */
-async function travelView(
-  travelOp: string | undefined,
+/** 出行计划查看（只读该 Profile 的 settings.travel_plan） */
+async function travelShowAction(
+  _args: Record<string, unknown>,
+  ctx: ToolContext,
+): Promise<ToolResult> {
+  const today = todayIso();
+  const state = readTravelPlan(ctx.db, ctx.profileId);
+  if (state.kind === "corrupt") {
+    return okJson({
+      出行模式: null,
+      说明: "出行计划数据损坏，已忽略；可重新 travel_set 覆盖，或先 travel_clear 清除",
+    });
+  }
+  if (state.kind === "none") {
+    return okJson({
+      出行模式: null,
+      生效: false,
+      今天: today,
+    });
+  }
+  const plan = state.plan;
+  return okJson({
+    出行模式: {
+      城市: plan.city,
+      城市ID: plan.cityId,
+      纬度: plan.lat,
+      经度: plan.lon,
+      开始: plan.start,
+      结束: plan.end,
+    },
+    生效: isTravelActive(plan, today),
+    今天: today,
+  });
+}
+
+/** 清除出行计划 */
+async function travelClearAction(
+  _args: Record<string, unknown>,
+  ctx: ToolContext,
+): Promise<ToolResult> {
+  deleteSetting(ctx.db, ctx.profileId, TRAVEL_PLAN_KEY);
+  return ok("已清除出行模式");
+}
+
+/** 设置出行计划（写该 Profile 的 settings.travel_plan，不新增表） */
+async function travelSetAction(
   args: Record<string, unknown>,
   ctx: ToolContext,
 ): Promise<ToolResult> {
   const today = todayIso();
-  if (travelOp === "show") {
-    const state = readTravelPlan(ctx.db, ctx.profileId);
-    if (state.kind === "corrupt") {
-      return okJson({
-        出行模式: null,
-        说明: "出行计划数据损坏，已忽略；可重新 set 覆盖，或先 clear 清除",
-      });
-    }
-    if (state.kind === "none") return okJson(null);
-    const plan = state.plan;
-    return okJson({
-      出行模式: {
-        城市: plan.city,
-        城市ID: plan.cityId,
-        纬度: plan.lat,
-        经度: plan.lon,
-        开始: plan.start,
-        结束: plan.end,
-      },
-      生效: isTravelActive(plan, today),
-      今天: today,
-    });
-  }
-  if (travelOp === "clear") {
-    deleteSetting(ctx.db, ctx.profileId, TRAVEL_PLAN_KEY);
-    return ok("已清除出行模式");
-  }
-  if (travelOp !== "set") return fail("travel 需要 action 参数（set/clear/show）");
   const city = typeof args.city === "string" ? args.city.trim() : "";
   if (city === "") return fail("设置出行计划需要 city 参数");
   const start = typeof args.start === "string" ? args.start : "";
@@ -250,36 +258,32 @@ async function locateAction(args: Record<string, unknown>, ctx: ToolContext): Pr
 }
 
 /**
- * 分发（P2-20）：`action` 是规范名，`view` 是兼容别名。`set/clear/show` 属于 travel 组
- * （隐含 view=travel），所以 `{view:"travel", action:"set"}` 的既有写法不变；
- * 只给 `view:"travel"` 或 `action:"travel"` 时 travelOp 为 undefined，由 travelView 明确报错。
- * 必填项集中校验（只判缺失/纯空白），格式校验仍留在各分支。
- * 空气质量只有 airView 一份实现：weather 的 air 分支与独立工具 air_quality 都调它。
+ * 分发：`action` 是规范名，`view` 是兼容别名；所有 action 均配字段白名单。
+ * 出行计划使用语义明确的 `travel_set` / `travel_clear` / `travel_show`，不再借道顶层 set/clear/show。
  */
 const weatherDispatch = defineActionTool({
   viewAlias: true,
-  conflictShowsGroup: true,
   actions: {
-    current: { handler: currentAction },
-    forecast: { handler: forecastAction },
-    alert: { handler: alertAction },
-    air: { handler: airView },
+    current: { fields: ["city"], handler: currentAction },
+    forecast: { fields: ["city", "days"], handler: forecastAction },
+    alert: { fields: ["city"], handler: alertAction },
+    air: { fields: ["city"], handler: airView },
     locate: {
+      fields: ["city"],
       requires: [{ field: "city", message: "locate 需要 city 参数" }],
       handler: locateAction,
     },
-    travel: { handler: (args, ctx) => travelView(undefined, args, ctx) },
-    set: {
-      group: "travel",
+    travel_set: {
+      fields: ["city", "start", "end"],
       requires: [
         { field: "city", message: "设置出行计划需要 city 参数" },
         { field: "start", message: "设置出行计划需要合法的 start/end 日期（YYYY-MM-DD）" },
         { field: "end", message: "设置出行计划需要合法的 start/end 日期（YYYY-MM-DD）" },
       ],
-      handler: (args, ctx) => travelView("set", args, ctx),
+      handler: travelSetAction,
     },
-    clear: { group: "travel", handler: (args, ctx) => travelView("clear", args, ctx) },
-    show: { group: "travel", handler: (args, ctx) => travelView("show", args, ctx) },
+    travel_clear: { fields: [], handler: travelClearAction },
+    travel_show: { fields: [], handler: travelShowAction },
   },
 });
 
@@ -297,36 +301,27 @@ registerModule({
     {
       name: "weather",
       description:
-        "天气查询（QWeather）：action=current 实时天气；action=forecast 七天/三天预报；action=alert 气象预警；action=locate 设置该 Profile 的默认位置（city 参数，如 '上海'）；action=air 空气质量（国标）；action=travel 出行模式（action=set 需 city/start/end，action=clear 清除，action=show 查看）。action 为规范名，view 为兼容别名（两者等价；同时传且指向不同分支会报错）。city 参数可选，缺省按「出行计划（窗口内）> 已设置位置 > DEFAULT_CITY」解析。",
+        "天气与空气质量查询（QWeather）：action=current 实时天气；action=forecast 七天/三天预报；action=alert 气象预警；action=air 空气质量（国标 AQI/PM2.5/PM10）；action=locate 设置该 Profile 的常驻位置（city 参数，如 '上海'）；action=travel_set 设置出行计划（需 city/start/end）；action=travel_clear 清除出行计划；action=travel_show 查看当前出行计划。action 为规范名，view 为兼容别名（两者等价；同时传且冲突会报错）。city 参数可选，缺省按「出行计划（窗口内）> 已设置位置 > DEFAULT_CITY」解析。",
       inputSchema: {
         action: weatherDispatch
           .actionEnum()
           .optional()
           .describe(
-            "分发（规范名）：current/forecast/alert/air/locate/travel；travel 另接受子操作 set/clear/show",
+            "分发（规范名）：current/forecast/alert/air/locate/travel_set/travel_clear/travel_show",
           ),
-        view: z
-          .enum(WEATHER_VIEWS)
+        view: weatherDispatch
+          .actionEnum()
           .optional()
           .describe("兼容别名，等价于 action；同时传且冲突会明确报错"),
-        city: z.string().max(64).optional().describe("城市名；locate / travel set 时必填"),
-        start: z.string().max(10).optional().describe("出行开始日期 YYYY-MM-DD；travel set 必填"),
-        end: z.string().max(10).optional().describe("出行结束日期 YYYY-MM-DD；travel set 必填"),
+        city: z.string().max(64).optional().describe("城市名；locate / travel_set 时必填"),
+        start: z.string().max(10).optional().describe("出行开始日期 YYYY-MM-DD；travel_set 必填"),
+        end: z.string().max(10).optional().describe("出行结束日期 YYYY-MM-DD；travel_set 必填"),
         days: z
           .union([z.literal(3), z.literal(7)])
           .optional()
-          .describe("预报天数，默认 7"),
+          .describe("预报天数，默认 7（仅 forecast 接受）"),
       },
       handler: weatherTool,
-    },
-    {
-      name: "air_quality",
-      description:
-        '空气质量（QWeather 国标 AQI/PM2.5/PM10），等价于 weather {action:"air"}（同一份实现，输出逐字一致）。city 可选，缺省按「出行计划（窗口内）> 已设置位置 > DEFAULT_CITY」解析。',
-      inputSchema: {
-        city: z.string().max(64).optional(),
-      },
-      handler: airView,
     },
   ],
   jobs: [

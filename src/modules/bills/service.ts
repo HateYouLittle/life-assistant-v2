@@ -1,10 +1,12 @@
 import type { DatabaseSync } from "node:sqlite";
 import { DATE_RE, isDate, TIME_RE, instantToLocalDate, nowIso, todayIso } from "../../time.js";
+import { withTransaction } from "../../core/database.js";
 import type { Recurrence } from "../../core/recurrence.js";
 import { ensureProfile, newId } from "../../core/settings.js";
 import { errorMessage, type ToolContext } from "../../core/registry.js";
 import {
   addExpenseChecked,
+  categoryScopeForLedger,
   centsToYuan,
   getLedger,
   getVisibleLedger,
@@ -71,6 +73,11 @@ export interface BillPatch {
   amountCents?: number;
   category?: string;
   ledgerId?: string;
+  startDate?: string;
+  freq?: Recurrence["freq"];
+  interval?: number;
+  time?: string;
+  autoRemind?: boolean;
   note?: string | null;
 }
 
@@ -115,8 +122,8 @@ function assertAmount(cents: number): void {
   }
 }
 
-function assertCategory(db: DatabaseSync, profileId: string, input: string): string {
-  const value = normalizeCategory(db, profileId, input);
+function assertCategory(db: DatabaseSync, scope: string | null, input: string): string {
+  const value = normalizeCategory(db, scope, input);
   if (value === "") throw new Error("周期账必须给 category（如「通讯」），入账时按它记");
   if (value.length > CATEGORY_MAX) throw new Error(`分类过长（≤${CATEGORY_MAX} 字符）`);
   return value;
@@ -126,6 +133,22 @@ function assertNote(note: string | null): string | null {
   if (note === null || note.trim() === "") return null;
   if (note.trim().length > NOTE_MAX) throw new Error(`备注过长（≤${NOTE_MAX} 字符）`);
   return note.trim();
+}
+
+function assertDate(date: string): void {
+  if (!DATE_RE.test(date) || !isDate(date)) {
+    throw new Error(`日期不合法: ${date}`);
+  }
+}
+
+function assertTime(time: string): void {
+  if (!TIME_RE.test(time)) throw new Error(`时刻不合法: ${time}`);
+}
+
+function assertInterval(interval: number): void {
+  if (!Number.isInteger(interval) || interval < 1 || interval > 36) {
+    throw new Error(`间隔不合法: ${String(interval)}（需为 1-36 的整数）`);
+  }
 }
 
 /** 模板账本必须是当前 Profile 可写的活动账本（家庭 + 自己的个人账本，未归档） */
@@ -169,6 +192,17 @@ function getBillByToken(db: DatabaseSync, profileId: string, token: string): Bil
     .get(profileId, token) as BillRow | undefined;
 }
 
+/**
+ * 启用中且开启自动提醒的周期账，若关联日程已被外部删除（schedule_id 置 NULL）或不再 active，
+ * 判为提醒已断开。
+ */
+export function isReminderBroken(db: DatabaseSync, bill: BillRow): boolean {
+  if (bill.status !== "active" || bill.auto_remind !== 1) return false;
+  if (bill.schedule_id === null) return true;
+  const schedule = getSchedule(db, bill.profile_id, bill.schedule_id);
+  return schedule === undefined || schedule.status !== "active";
+}
+
 function scheduleInputOf(bill: {
   name: string;
   startDate: string;
@@ -201,9 +235,8 @@ export interface CreateBillOutcome {
 }
 
 /**
- * 新建模板。顺序：先校验 → 建关联日程（日程自己的事务，含首次物化）→ 单条 INSERT 模板。
- * 日程层的 withTransaction 不支持嵌套，所以没法把两步包进同一个事务；第二步失败时把刚建的
- * 日程取消掉（补偿），不留「有提醒、没模板」的孤儿。幂等键撞车同样走补偿后查回原模板。
+ * 新建模板：在单个原子事务（SAVEPOINT 嵌套）内同时建关联提醒日程与插入模板行；
+ * 任一步失败整笔回滚，不留孤儿提醒日程。幂等键撞车时回滚后查回原模板。
  */
 export function createBill(
   db: DatabaseSync,
@@ -220,144 +253,229 @@ export function createBill(
   }
   const name = assertName(input.name);
   assertAmount(input.amountCents);
-  const category = assertCategory(db, profileId, input.category);
-  assertWritableLedger(db, profileId, input.ledgerId);
+  const ledger = assertWritableLedger(db, profileId, input.ledgerId);
+  const category = assertCategory(db, categoryScopeForLedger(ledger, profileId), input.category);
   const note = assertNote(input.note);
-  if (!DATE_RE.test(input.startDate) || !isDate(input.startDate)) {
-    throw new Error(`日期不合法: ${input.startDate}`);
-  }
-  if (!TIME_RE.test(input.time)) throw new Error(`时刻不合法: ${input.time}`);
+  assertDate(input.startDate);
+  assertTime(input.time);
+  assertInterval(input.recurrence.interval ?? 1);
 
-  ensureProfile(db, profileId);
-  const schedule = input.autoRemind
-    ? createSchedule(db, profileId, scheduleInputOf({ ...input, name }))
-    : null;
-  const id = newId();
-  const ts = nowIso();
   try {
-    db.prepare(
-      `INSERT INTO recurring_bills (id, profile_id, name, amount_cents, category, ledger_id, start_date,
-         recurrence_json, time, auto_remind, schedule_id, note, status, created_at, updated_at, client_token)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`,
-    ).run(
-      id,
-      profileId,
-      name,
-      input.amountCents,
-      category,
-      input.ledgerId,
-      input.startDate,
-      JSON.stringify(input.recurrence),
-      input.time,
-      input.autoRemind ? 1 : 0,
-      schedule?.id ?? null,
-      note,
-      ts,
-      ts,
-      clientToken,
-    );
+    const bill = withTransaction(db, () => {
+      ensureProfile(db, profileId);
+      const schedule = input.autoRemind
+        ? createSchedule(db, profileId, scheduleInputOf({ ...input, name }))
+        : null;
+      const id = newId();
+      const ts = nowIso();
+      db.prepare(
+        `INSERT INTO recurring_bills (id, profile_id, name, amount_cents, category, ledger_id, start_date,
+           recurrence_json, time, auto_remind, schedule_id, note, status, created_at, updated_at, client_token)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`,
+      ).run(
+        id,
+        profileId,
+        name,
+        input.amountCents,
+        category,
+        input.ledgerId,
+        input.startDate,
+        JSON.stringify(input.recurrence),
+        input.time,
+        input.autoRemind ? 1 : 0,
+        schedule?.id ?? null,
+        note,
+        ts,
+        ts,
+        clientToken,
+      );
+      return getBill(db, profileId, id) as BillRow;
+    });
+    return { bill, existed: false };
   } catch (e) {
-    if (schedule !== null) deleteSchedule(db, profileId, schedule.id);
     if (clientToken !== null && errorMessage(e).includes("client_token")) {
       const existing = getBillByToken(db, profileId, clientToken);
       if (existing !== undefined) return { bill: existing, existed: true };
     }
     throw e;
   }
-  return { bill: getBill(db, profileId, id) as BillRow, existed: false };
 }
 
-/** 改金额/分类/账本/名称/备注；周期与到期日不在此改（停用后重建，避免期次幂等键漂移） */
+/**
+ * 更新模板（原子事务）：支持改名称、金额、分类、账本、备注，以及到期日/周期/提醒时刻/提醒开关。
+ * 启用状态下若修改了日程节奏字段或开启/重建提醒，会原子取消旧关联日程并新建同步的循环提醒。
+ */
 export function updateBill(
   db: DatabaseSync,
   profileId: string,
   id: string,
   patch: BillPatch,
 ): BillRow {
-  const bill = getBill(db, profileId, id);
-  if (bill === undefined) throw new Error(`周期账不存在: ${id}`);
-  const name = patch.name === undefined ? bill.name : assertName(patch.name);
-  if (patch.amountCents !== undefined) assertAmount(patch.amountCents);
-  const category =
-    patch.category === undefined ? bill.category : assertCategory(db, profileId, patch.category);
-  if (patch.ledgerId !== undefined) assertWritableLedger(db, profileId, patch.ledgerId);
-  const note = patch.note === undefined ? bill.note : assertNote(patch.note);
-  db.prepare(
-    `UPDATE recurring_bills SET name = ?, amount_cents = ?, category = ?, ledger_id = ?, note = ?,
-       updated_at = ? WHERE id = ?`,
-  ).run(
-    name,
-    patch.amountCents ?? bill.amount_cents,
-    category,
-    patch.ledgerId ?? bill.ledger_id,
-    note,
-    nowIso(),
-    id,
-  );
-  if (name !== bill.name && bill.schedule_id !== null) {
-    const schedule = getSchedule(db, profileId, bill.schedule_id);
-    if (schedule !== undefined && schedule.status === "active") {
-      updateSchedule(db, profileId, schedule.id, { title: scheduleTitleOf(name) });
+  return withTransaction(db, () => {
+    const bill = getBill(db, profileId, id);
+    if (bill === undefined) throw new Error(`周期账不存在: ${id}`);
+    const name = patch.name === undefined ? bill.name : assertName(patch.name);
+    if (patch.amountCents !== undefined) assertAmount(patch.amountCents);
+    const targetLedger =
+      patch.ledgerId !== undefined
+        ? assertWritableLedger(db, profileId, patch.ledgerId)
+        : getLedger(db, bill.ledger_id);
+    const categoryScope =
+      targetLedger === undefined ? profileId : categoryScopeForLedger(targetLedger, profileId);
+    const category =
+      patch.category === undefined
+        ? bill.category
+        : assertCategory(db, categoryScope, patch.category);
+    const note = patch.note === undefined ? bill.note : assertNote(patch.note);
+
+    const oldRec = JSON.parse(bill.recurrence_json) as Recurrence;
+    const startDate = patch.startDate ?? bill.start_date;
+    const freq = patch.freq ?? oldRec.freq;
+    const interval = patch.interval ?? oldRec.interval ?? 1;
+    const time = patch.time ?? bill.time;
+    const autoRemind = patch.autoRemind ?? bill.auto_remind === 1;
+
+    if (patch.startDate !== undefined) assertDate(startDate);
+    if (patch.time !== undefined) assertTime(time);
+    if (patch.interval !== undefined) assertInterval(interval);
+
+    const newRecurrence: Recurrence = { freq, interval };
+    const newRecurrenceJson = JSON.stringify(newRecurrence);
+    const timingChanged =
+      startDate !== bill.start_date ||
+      newRecurrenceJson !== bill.recurrence_json ||
+      time !== bill.time;
+
+    let nextScheduleId = bill.schedule_id;
+    if (bill.status === "active") {
+      const existing =
+        bill.schedule_id === null ? undefined : getSchedule(db, profileId, bill.schedule_id);
+      const hasActiveSchedule = existing !== undefined && existing.status === "active";
+
+      if (!autoRemind) {
+        if (hasActiveSchedule) deleteSchedule(db, profileId, existing.id);
+        nextScheduleId = null;
+      } else if (
+        timingChanged ||
+        (!hasActiveSchedule && (patch.autoRemind === true || timingChanged))
+      ) {
+        if (hasActiveSchedule) deleteSchedule(db, profileId, existing.id);
+        const created = createSchedule(
+          db,
+          profileId,
+          scheduleInputOf({ name, startDate, recurrence: newRecurrence, time }),
+        );
+        nextScheduleId = created.id;
+      } else if (hasActiveSchedule && name !== bill.name) {
+        updateSchedule(db, profileId, existing.id, { title: scheduleTitleOf(name) });
+      }
     }
-  }
-  return getBill(db, profileId, id) as BillRow;
+
+    db.prepare(
+      `UPDATE recurring_bills
+       SET name = ?, amount_cents = ?, category = ?, ledger_id = ?, start_date = ?,
+           recurrence_json = ?, time = ?, auto_remind = ?, schedule_id = ?, note = ?,
+           updated_at = ?
+       WHERE id = ?`,
+    ).run(
+      name,
+      patch.amountCents ?? bill.amount_cents,
+      category,
+      patch.ledgerId ?? bill.ledger_id,
+      startDate,
+      newRecurrenceJson,
+      time,
+      autoRemind ? 1 : 0,
+      nextScheduleId,
+      note,
+      nowIso(),
+      id,
+    );
+    return getBill(db, profileId, id) as BillRow;
+  });
 }
 
 /**
- * 停用：模板置 paused，关联日程取消（deleteSchedule：status=cancelled，未发的 occurrence 清掉），
+ * 停用（原子事务）：模板置 paused，关联日程取消（deleteSchedule：status=cancelled，未发的 occurrence 清掉），
  * 之后不再产生提醒。历史 expenses 一行不动。已停用再停用幂等。
  */
 export function pauseBill(db: DatabaseSync, profileId: string, id: string): BillRow {
-  const bill = getBill(db, profileId, id);
-  if (bill === undefined) throw new Error(`周期账不存在: ${id}`);
-  if (bill.status === "paused") return bill;
-  if (bill.schedule_id !== null) {
-    const schedule = getSchedule(db, profileId, bill.schedule_id);
-    if (schedule !== undefined && schedule.status === "active") {
-      deleteSchedule(db, profileId, schedule.id);
+  return withTransaction(db, () => {
+    const bill = getBill(db, profileId, id);
+    if (bill === undefined) throw new Error(`周期账不存在: ${id}`);
+    if (bill.status === "paused") return bill;
+    if (bill.schedule_id !== null) {
+      const schedule = getSchedule(db, profileId, bill.schedule_id);
+      if (schedule !== undefined && schedule.status === "active") {
+        deleteSchedule(db, profileId, schedule.id);
+      }
     }
-  }
-  db.prepare("UPDATE recurring_bills SET status = 'paused', updated_at = ? WHERE id = ?").run(
-    nowIso(),
-    id,
-  );
-  return getBill(db, profileId, id) as BillRow;
+    db.prepare("UPDATE recurring_bills SET status = 'paused', updated_at = ? WHERE id = ?").run(
+      nowIso(),
+      id,
+    );
+    return getBill(db, profileId, id) as BillRow;
+  });
 }
 
-/** 恢复：按原到期日相位与周期重建一条关联日程（物化从今天起，过去的期次不补提醒） */
+/**
+ * 恢复（原子事务）：按原到期日相位与周期重建一条关联日程（物化从今天起，过去的期次不补提醒）。
+ * 若模板已处于 active 但关联提醒日程已断开，同样重建并重新绑定提醒。
+ */
 export function resumeBill(db: DatabaseSync, profileId: string, id: string): BillRow {
-  const bill = getBill(db, profileId, id);
-  if (bill === undefined) throw new Error(`周期账不存在: ${id}`);
-  if (bill.status === "active") return bill;
-  assertWritableLedger(db, profileId, bill.ledger_id);
-  let scheduleId: string | null = null;
-  if (bill.auto_remind === 1) {
-    const schedule = createSchedule(
-      db,
-      profileId,
-      scheduleInputOf({
-        name: bill.name,
-        startDate: bill.start_date,
-        recurrence: JSON.parse(bill.recurrence_json) as Recurrence,
-        time: bill.time,
-      }),
-    );
-    scheduleId = schedule.id;
-  }
-  try {
+  return withTransaction(db, () => {
+    const bill = getBill(db, profileId, id);
+    if (bill === undefined) throw new Error(`周期账不存在: ${id}`);
+    const broken = isReminderBroken(db, bill);
+    if (bill.status === "active" && !broken) return bill;
+    assertWritableLedger(db, profileId, bill.ledger_id);
+    let scheduleId: string | null = bill.schedule_id;
+    if (bill.auto_remind === 1) {
+      const schedule = createSchedule(
+        db,
+        profileId,
+        scheduleInputOf({
+          name: bill.name,
+          startDate: bill.start_date,
+          recurrence: JSON.parse(bill.recurrence_json) as Recurrence,
+          time: bill.time,
+        }),
+      );
+      scheduleId = schedule.id;
+    } else {
+      scheduleId = null;
+    }
     db.prepare(
       "UPDATE recurring_bills SET status = 'active', schedule_id = ?, updated_at = ? WHERE id = ?",
     ).run(scheduleId, nowIso(), id);
-  } catch (e) {
-    if (scheduleId !== null) deleteSchedule(db, profileId, scheduleId);
-    throw e;
-  }
-  return getBill(db, profileId, id) as BillRow;
+    return getBill(db, profileId, id) as BillRow;
+  });
 }
 
-/** 下次到期（本地日期）：关联日程最早一个未完成发生；无提醒的模板返回 null */
+/**
+ * 删除模板（原子事务）：删除 recurring_bills 行并取消关联的活跃提醒日程；
+ * 历史已入账的 expenses 记录完全保留。
+ */
+export function deleteBill(db: DatabaseSync, profileId: string, id: string): BillRow {
+  return withTransaction(db, () => {
+    const bill = getBill(db, profileId, id);
+    if (bill === undefined) throw new Error(`周期账不存在: ${id}`);
+    if (bill.schedule_id !== null) {
+      const schedule = getSchedule(db, profileId, bill.schedule_id);
+      if (schedule !== undefined && schedule.status === "active") {
+        deleteSchedule(db, profileId, schedule.id);
+      }
+    }
+    db.prepare("DELETE FROM recurring_bills WHERE id = ? AND profile_id = ?").run(id, profileId);
+    return bill;
+  });
+}
+
+/** 下次到期（本地日期）：关联日程最早一个未完成发生；无提醒或提醒断开的模板返回 null */
 export function nextDueDate(db: DatabaseSync, bill: BillRow): string | null {
   if (bill.schedule_id === null || bill.status !== "active") return null;
+  const schedule = getSchedule(db, bill.profile_id, bill.schedule_id);
+  if (schedule === undefined || schedule.status !== "active") return null;
   const first = pendingOccurrences(db, bill.schedule_id, 1)[0];
   return first === undefined ? null : instantToLocalDate(first.event_at);
 }
@@ -472,50 +590,53 @@ export function payBill(
   bill: BillRow,
   date: string | null,
 ): PayOutcome {
-  if (bill.status !== "active") throw new Error(`周期账「${bill.name}」已停用，不能入账`);
-  const today = todayIso();
-  const schedule =
-    bill.schedule_id === null ? null : (getSchedule(db, bill.profile_id, bill.schedule_id) ?? null);
-  const open =
-    schedule === null || schedule.status !== "active"
-      ? []
-      : pendingOccurrences(db, schedule.id, 50).map((o) => ({
-          key: o.occurrence_key,
-          date: instantToLocalDate(o.event_at),
-        }));
-  let target: { key: string; date: string } | undefined;
-  let period: string;
-  if (date !== null) {
-    period = date;
-    target = open.find((o) => o.date === date);
-  } else {
-    const dueNow = open.find((o) => o.date <= today);
-    if (dueNow !== undefined) {
-      target = dueNow;
-      period = dueNow.date;
+  return withTransaction(db, () => {
+    if (bill.status !== "active") throw new Error(`周期账「${bill.name}」已停用，不能入账`);
+    const today = todayIso();
+    const schedule =
+      bill.schedule_id === null
+        ? null
+        : (getSchedule(db, bill.profile_id, bill.schedule_id) ?? null);
+    const open =
+      schedule === null || schedule.status !== "active"
+        ? []
+        : pendingOccurrences(db, schedule.id, 50).map((o) => ({
+            key: o.occurrence_key,
+            date: instantToLocalDate(o.event_at),
+          }));
+    let target: { key: string; date: string } | undefined;
+    let period: string;
+    if (date !== null) {
+      period = date;
+      target = open.find((o) => o.date === date);
     } else {
-      const recentPaid = recentlyPaidDuePeriod(db, bill, schedule, today);
-      if (recentPaid !== null) {
-        period = recentPaid;
-        target = undefined;
+      const dueNow = open.find((o) => o.date <= today);
+      if (dueNow !== undefined) {
+        target = dueNow;
+        period = dueNow.date;
       } else {
-        target = open[0];
-        period = target?.date ?? today;
+        const recentPaid = recentlyPaidDuePeriod(db, bill, schedule, today);
+        if (recentPaid !== null) {
+          period = recentPaid;
+          target = undefined;
+        } else {
+          target = open[0];
+          period = target?.date ?? today;
+        }
       }
     }
-  }
-  // 先入账再完成：入账失败（账本被归档/转走）时提醒保持未完成，用户修好后还能再说一次「交了」
-  const recorded = recordBillPayment(db, ctx, bill, period);
-  let completedOccurrence: string | null = null;
-  if (target !== undefined && schedule !== null) {
-    const after = completeSchedule(db, bill.profile_id, schedule.id, target.key);
-    completedOccurrence = target.key;
-    // 补物化下一期：回执里的「下次到期」要立刻可见，不必等下一分钟的 tick
-    materializeSchedule(db, after);
-  }
-  return {
-    ...recorded,
-    completedOccurrence,
-    schedule: schedule === null ? null : (getSchedule(db, bill.profile_id, schedule.id) ?? null),
-  };
+    const recorded = recordBillPayment(db, ctx, bill, period);
+    let completedOccurrence: string | null = null;
+    if (target !== undefined && schedule !== null) {
+      const after = completeSchedule(db, bill.profile_id, schedule.id, target.key);
+      completedOccurrence = target.key;
+      // 补物化下一期：回执里的「下次到期」要立刻可见，不必等下一分钟的 tick
+      materializeSchedule(db, after);
+    }
+    return {
+      ...recorded,
+      completedOccurrence,
+      schedule: schedule === null ? null : (getSchedule(db, bill.profile_id, schedule.id) ?? null),
+    };
+  });
 }

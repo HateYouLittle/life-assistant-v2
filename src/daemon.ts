@@ -40,7 +40,6 @@ import { applySecureUmask, createRequestGuard, hardenDataDir } from "./core/secu
 import { ensureProfile, pruneCache } from "./core/settings.js";
 import { registerAllModules } from "./modules/index.js";
 import { createOpsApp } from "./server/ops.js";
-import { createStatusApp } from "./server/status.js";
 import { now, TZ } from "./time.js";
 
 const require = createRequire(import.meta.url);
@@ -312,11 +311,11 @@ export function createHttpHandler(
   db: DatabaseSync,
   hooks: HttpHandlerHooks = {},
 ): (req: IncomingMessage, res: ServerResponse) => void {
-  // 运维端点（/metrics、/readyz）是独立子应用，挂在同一个 Hono 上：共享 createHttpHandler 的 Host/Origin 守卫与限流。
-  const app = createStatusApp(config, db).route("/", createOpsApp(config, db));
+  // 运维端点（/healthz、/readyz、/metrics、/api/jobs）与 /mcp 共享 createHttpHandler 的 Host/Origin 守卫与限流。
+  const app = createOpsApp(config, db);
   const honoListener = getRequestListener(app.fetch);
-  // Host/Origin 守卫：状态页与 /mcp 都没有 CSRF token，浏览器跨站请求（含 DNS rebinding：
-  // 攻击者把域名解析到 127.0.0.1）会带着伪造 Host 直接读写个人数据。没有 Origin 的
+  // Host/Origin 守卫：/mcp 与运维端点都没有 CSRF token，浏览器跨站请求（含 DNS rebinding：
+  // 攻击者把域名解析到 127.0.0.1）会带着伪造 Host 直接访问。没有 Origin 的
   // 非浏览器客户端（Hermes/CLI/curl）照常放行。
   const guard = createRequestGuard(config);
   // 固定窗口限流：公网（经 Lucky 反代）暴露后的兜底，避免一个来源把服务打满。

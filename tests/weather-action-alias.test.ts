@@ -89,23 +89,19 @@ function isErrorOf(result: unknown): boolean {
   return (result as { isError?: boolean }).isError === true;
 }
 
-function airQualityTool() {
-  const def = allTools().find((t) => t.def.name === "air_quality")?.def;
-  assert.ok(def !== undefined, "应注册 air_quality 工具");
-  return def;
-}
-
-describe("P2-20 空气质量单一实现", () => {
-  it("air_quality / view=air / action=air 三路输出逐字一致", async () => {
+describe("P1-4 空气质量统一入口（移除冗余 air_quality 工具）", () => {
+  it("不再注册冗余的 air_quality 工具；weather action=air 与 view=air 逐字一致", async () => {
     const env = makeTestEnv(ENV);
     try {
+      assert.equal(
+        allTools().find((t) => t.def.name === "air_quality"),
+        undefined,
+        "冗余的 air_quality 工具应已移除",
+      );
       await withMockFetch(async () => {
         const viaView = textOf(await tool(env, { view: "air", city: "上海" }));
         const viaAction = textOf(await tool(env, { action: "air", city: "上海" }));
-        const viaTool = textOf(await airQualityTool().handler({ city: "上海" }, ctxOf(env)));
-        // 逐字一致：三路必须走同一份实现，任何一路单独改口径都会在这里变红
         assert.equal(viaAction, viaView, "action=air 与 view=air 输出应逐字一致");
-        assert.equal(viaTool, viaView, "air_quality 与 weather view=air 输出应逐字一致");
         const payload = JSON.parse(viaView) as { 城市: string; 空气质量: { rows: string[][] } };
         assert.equal(payload.城市, "上海");
         assert.deepEqual(
@@ -119,8 +115,8 @@ describe("P2-20 空气质量单一实现", () => {
   });
 });
 
-describe("P2-20 action/view 兼容", () => {
-  it("action 与 view 等价（current / forecast / alert / air）", async () => {
+describe("weather action/view 兼容与字段白名单", () => {
+  it("action 与 view 等价（current / forecast / alert / air / travel_show）", async () => {
     const env = makeTestEnv(ENV);
     try {
       await withMockFetch(async () => {
@@ -129,53 +125,9 @@ describe("P2-20 action/view 兼容", () => {
           const viaAction = textOf(await tool(env, { action: view, city: "上海" }));
           assert.equal(viaAction, viaView, `${view}: action 与 view 应等价`);
         }
-      });
-    } finally {
-      cleanupTestEnv(env);
-    }
-  });
-
-  it("action 与 view 同时传且一致时正常工作", async () => {
-    const env = makeTestEnv(ENV);
-    try {
-      await withMockFetch(async () => {
-        const both = textOf(await tool(env, { action: "current", view: "current", city: "上海" }));
-        const single = textOf(await tool(env, { view: "current", city: "上海" }));
-        assert.equal(both, single);
-      });
-    } finally {
-      cleanupTestEnv(env);
-    }
-  });
-
-  it("action 与 view 冲突 → 明确报错，不静默取其一", async () => {
-    const env = makeTestEnv(ENV);
-    try {
-      await withMockFetch(async () => {
-        const cases: Array<[string, Record<string, unknown>]> = [
-          ["两个视图名不同", { action: "air", view: "current", city: "上海" }],
-          ["子操作隐含 travel 与 view 冲突", { action: "set", view: "air", city: "上海" }],
-          ["view=travel 但 action 指向别的视图", { view: "travel", action: "current" }],
-        ];
-        for (const [why, args] of cases) {
-          const result = await tool(env, args);
-          assert.equal(isErrorOf(result), true, `${why} 应被拒绝`);
-          assert.match(textOf(result), /冲突/, `${why} 应报「冲突」`);
-        }
-      });
-    } finally {
-      cleanupTestEnv(env);
-    }
-  });
-
-  it("冲突文案逐字：action=set 属 travel 组，与 view=current 冲突", async () => {
-    const env = makeTestEnv(ENV);
-    try {
-      await withMockFetch(async () => {
-        const result = await tool(env, { action: "set", view: "current" });
         assert.equal(
-          textOf(result),
-          "错误：action 与 view 冲突: action=set（travel）, view=current",
+          textOf(await tool(env, { action: "travel_show" })),
+          textOf(await tool(env, { view: "travel_show" })),
         );
       });
     } finally {
@@ -183,22 +135,36 @@ describe("P2-20 action/view 兼容", () => {
     }
   });
 
-  it("未知取值统一 `未知 action: …`；两者都不给明确报缺", async () => {
+  it("action 与 view 同时传且一致时正常工作；冲突明确报错", async () => {
     const env = makeTestEnv(ENV);
     try {
       await withMockFetch(async () => {
+        const both = textOf(await tool(env, { action: "current", view: "current", city: "上海" }));
+        const single = textOf(await tool(env, { view: "current", city: "上海" }));
+        assert.equal(both, single);
+
         for (const args of [
-          { view: "bogus" },
-          { action: "bogus" },
-          { action: "bogus", view: "bogus" },
+          { action: "air", view: "current", city: "上海" },
+          { action: "travel_show", view: "air" },
         ]) {
           const result = await tool(env, args);
-          assert.equal(isErrorOf(result), true, `${JSON.stringify(args)} 应被拒绝`);
-          assert.match(
-            textOf(result),
-            /^错误：未知 action: bogus$/,
-            "未知分支前缀应与其它工具一致",
-          );
+          assert.equal(isErrorOf(result), true);
+          assert.match(textOf(result), /冲突/);
+        }
+      });
+    } finally {
+      cleanupTestEnv(env);
+    }
+  });
+
+  it("旧 travel/set/clear/show 与未知取值统一报 `未知 action: …`；两者都不给明确报缺", async () => {
+    const env = makeTestEnv(ENV);
+    try {
+      await withMockFetch(async () => {
+        for (const bad of ["bogus", "travel", "set", "clear", "show"]) {
+          const result = await tool(env, { action: bad });
+          assert.equal(isErrorOf(result), true, `${bad} 应被拒绝`);
+          assert.equal(textOf(result), `错误：未知 action: ${bad}`);
         }
         const empty = await tool(env, {});
         assert.equal(isErrorOf(empty), true);
@@ -209,40 +175,43 @@ describe("P2-20 action/view 兼容", () => {
     }
   });
 
-  it("既有 travel 写法不变：view=travel+action=set/show/clear 与 action 规范名等价", async () => {
+  it("travel_set / travel_show / travel_clear 完整往返（无计划返回结构化 JSON）", async () => {
     const env = makeTestEnv(ENV);
     try {
       await withMockFetch(async () => {
         const start = todayIso();
         const end = todayIso();
-        const viaLegacy = await tool(env, {
-          view: "travel",
-          action: "set",
+        const setRes = await tool(env, {
+          action: "travel_set",
           city: "上海",
           start,
           end,
         });
-        assert.equal(isErrorOf(viaLegacy), false, textOf(viaLegacy));
-        const legacyShow = textOf(await tool(env, { view: "travel", action: "show" }));
-        // action 规范名形式：action=show 隐含 view=travel
-        assert.equal(textOf(await tool(env, { action: "show" })), legacyShow);
-        assert.equal(
-          textOf(await tool(env, { action: "clear" })),
-          textOf(await tool(env, { view: "travel", action: "clear" })),
-        );
-        // 清掉后再 show 应回到 null（证明 clear 真的生效）
-        assert.equal(textOf(await tool(env, { action: "show" })), "null");
-        // 只给 view=travel 不给子操作：仍按既有文案报错
-        const missingOp = await tool(env, { view: "travel" });
-        assert.equal(isErrorOf(missingOp), true);
-        assert.match(textOf(missingOp), /set\/clear\/show/);
+        assert.equal(isErrorOf(setRes), false, textOf(setRes));
+        const shown = JSON.parse(textOf(await tool(env, { action: "travel_show" }))) as {
+          出行模式: { 城市: string } | null;
+          生效: boolean;
+        };
+        assert.equal(shown.出行模式?.城市, "上海");
+        assert.equal(shown.生效, true);
+
+        const cleared = await tool(env, { action: "travel_clear" });
+        assert.equal(isErrorOf(cleared), false);
+        const afterClear = JSON.parse(textOf(await tool(env, { action: "travel_show" }))) as {
+          出行模式: null;
+          生效: boolean;
+          今天: string;
+        };
+        assert.equal(afterClear.出行模式, null);
+        assert.equal(afterClear.生效, false);
+        assert.equal(afterClear.今天, todayIso());
       });
     } finally {
       cleanupTestEnv(env);
     }
   });
 
-  it("必填参数表集中校验：locate 缺 city、travel set 缺 start/end", async () => {
+  it("必填参数表集中校验：locate 缺 city、travel_set 缺 start/end", async () => {
     const env = makeTestEnv(ENV);
     try {
       await withMockFetch(async () => {
@@ -250,13 +219,46 @@ describe("P2-20 action/view 兼容", () => {
         assert.equal(isErrorOf(noCity), true);
         assert.match(textOf(noCity), /locate 需要 city 参数/);
 
-        const noDates = await tool(env, { action: "set", city: "上海" });
+        const noDates = await tool(env, { action: "travel_set", city: "上海" });
         assert.equal(isErrorOf(noDates), true);
         assert.match(textOf(noDates), /start\/end/);
 
         const blankCity = await tool(env, { action: "locate", city: "   " });
         assert.equal(isErrorOf(blankCity), true);
         assert.match(textOf(blankCity), /locate 需要 city 参数/);
+      });
+    } finally {
+      cleanupTestEnv(env);
+    }
+  });
+
+  it("字段白名单：拒绝当前 action 不接受的多余字段", async () => {
+    const env = makeTestEnv(ENV);
+    try {
+      await withMockFetch(async () => {
+        const cases: Array<[Record<string, unknown>, string, string]> = [
+          [{ action: "current", days: 3 }, "days", "current"],
+          [{ action: "air", start: "2026-01-01" }, "start", "air"],
+          [{ action: "locate", city: "上海", days: 7 }, "days", "locate"],
+          [{ action: "travel_show", city: "上海" }, "city", "travel_show"],
+          [{ action: "travel_clear", city: "上海" }, "city", "travel_clear"],
+          [
+            {
+              action: "travel_set",
+              city: "上海",
+              start: todayIso(),
+              end: todayIso(),
+              days: 3,
+            },
+            "days",
+            "travel_set",
+          ],
+        ];
+        for (const [args, field, action] of cases) {
+          const result = await tool(env, args);
+          assert.equal(isErrorOf(result), true, `${JSON.stringify(args)} 应拒绝`);
+          assert.equal(textOf(result), `错误：未知字段: ${field}（action=${action} 不接受）`);
+        }
       });
     } finally {
       cleanupTestEnv(env);

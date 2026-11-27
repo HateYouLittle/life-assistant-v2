@@ -21,8 +21,10 @@ import {
 import {
   billBySchedule,
   createBill,
+  deleteBill,
   dueTitle,
   getBill,
+  isReminderBroken,
   listBills,
   nextDueDate,
   pauseBill,
@@ -65,6 +67,7 @@ function repeatText(bill: BillRow): string {
 
 function billView(db: DatabaseSync, bill: BillRow): Record<string, unknown> {
   const ledger = getLedger(db, bill.ledger_id);
+  const broken = isReminderBroken(db, bill);
   return {
     id: bill.id,
     名称: bill.name,
@@ -74,6 +77,12 @@ function billView(db: DatabaseSync, bill: BillRow): Record<string, unknown> {
     重复: repeatText(bill),
     提醒时刻: bill.time,
     自动提醒: bill.auto_remind === 1,
+    ...(broken
+      ? {
+          提醒状态:
+            "已断开（关联日程已被删除或结束，可用 bill resume 或 bill update {remind:true} 重建）",
+        }
+      : {}),
     状态: bill.status === "active" ? "启用" : "已停用",
     下次到期: nextDueDate(db, bill),
     ...(bill.note === null ? {} : { 备注: bill.note }),
@@ -92,23 +101,34 @@ function recordView(outcome: RecordOutcome): Record<string, unknown> {
   };
 }
 
+type BillResolution =
+  | { kind: "hit"; bill: BillRow }
+  | { kind: "invalid"; message: string }
+  | { kind: "not_found"; message: string }
+  | { kind: "candidates"; hits: BillRow[]; match: string };
+
 /** pay 的目标：id 优先；否则按名称关键词在启用模板里唯一定位 */
 function resolveBill(
   db: DatabaseSync,
   profileId: string,
   args: Record<string, unknown>,
-): BillRow | string {
+): BillResolution {
   if (typeof args.id === "string") {
-    return getBill(db, profileId, args.id) ?? `周期账不存在: ${args.id}`;
+    const found = getBill(db, profileId, args.id);
+    return found === undefined
+      ? { kind: "not_found", message: `周期账不存在: ${args.id}` }
+      : { kind: "hit", bill: found };
   }
   if (typeof args.match !== "string" || args.match.trim() === "") {
-    return "pay 需要 id 或 match（名称关键词，如「话费」）";
+    return { kind: "invalid", message: "pay 需要 id 或 match（名称关键词，如「话费」）" };
   }
   const key = args.match.trim().toLowerCase();
   const hits = listBills(db, profileId, "active").filter((b) => b.name.toLowerCase().includes(key));
-  if (hits.length === 1) return hits[0] as BillRow;
-  if (hits.length === 0) return `没有名称包含「${args.match}」的启用周期账`;
-  return `「${args.match}」匹配到多个周期账：${hits.map((b) => `${b.name}（id=${b.id}）`).join("、")}，请传 id`;
+  if (hits.length === 1) return { kind: "hit", bill: hits[0] as BillRow };
+  if (hits.length === 0) {
+    return { kind: "not_found", message: `没有名称包含「${args.match}」的启用周期账` };
+  }
+  return { kind: "candidates", hits, match: args.match };
 }
 
 function billAdd(args: Record<string, unknown>, ctx: ToolContext): ToolResult {
@@ -169,6 +189,11 @@ function billUpdate(args: Record<string, unknown>, ctx: ToolContext): ToolResult
   if (args.amount !== undefined) patch.amountCents = amountCents(args.amount);
   if (args.category !== undefined) patch.category = String(args.category);
   if (args.ledger_id !== undefined) patch.ledgerId = String(args.ledger_id);
+  if (args.date !== undefined) patch.startDate = String(args.date);
+  if (args.freq !== undefined) patch.freq = args.freq as Recurrence["freq"];
+  if (args.interval !== undefined) patch.interval = Number(args.interval);
+  if (args.time !== undefined) patch.time = String(args.time);
+  if (args.remind !== undefined) patch.autoRemind = Boolean(args.remind);
   if (args.note !== undefined) patch.note = args.note === null ? null : String(args.note);
   if (Object.keys(patch).length === 0) return fail("没有提供要更新的字段");
   return okJson({ 已更新: billView(ctx.db, updateBill(ctx.db, ctx.profileId, args.id, patch)) });
@@ -188,10 +213,34 @@ function billResume(args: Record<string, unknown>, ctx: ToolContext): ToolResult
   return okJson({ 已恢复: billView(ctx.db, resumeBill(ctx.db, ctx.profileId, args.id)) });
 }
 
+function billDelete(args: Record<string, unknown>, ctx: ToolContext): ToolResult {
+  if (typeof args.id !== "string") return fail("delete 需要 id");
+  const bill = deleteBill(ctx.db, ctx.profileId, args.id);
+  return okJson({
+    已删除: { id: bill.id, 名称: bill.name },
+    说明: "关联提醒已取消；历史入账记录保留不动",
+  });
+}
+
 function billPay(args: Record<string, unknown>, ctx: ToolContext): ToolResult {
   const db = ctx.db;
-  const bill = resolveBill(db, ctx.profileId, args);
-  if (typeof bill === "string") return okJson({ 结果: "未找到", 说明: bill });
+  const resolved = resolveBill(db, ctx.profileId, args);
+  if (resolved.kind === "invalid") return fail(resolved.message);
+  if (resolved.kind === "not_found") return okJson({ 结果: "未找到", 说明: resolved.message });
+  if (resolved.kind === "candidates") {
+    return okJson({
+      结果: "多个候选",
+      说明: `「${resolved.match}」匹配到多个启用周期账，请让用户确认后用 id 指定`,
+      候选: resolved.hits.map((b) => ({
+        id: b.id,
+        名称: b.name,
+        金额: yuanText(b.amount_cents),
+        分类: b.category,
+        下次到期: nextDueDate(db, b),
+      })),
+    });
+  }
+  const bill = resolved.bill;
   const outcome = payBill(db, ctx, bill, typeof args.date === "string" ? args.date : null);
   return okJson({
     结果: outcome.reused ? "已处理" : "已入账",
@@ -226,11 +275,24 @@ const billDispatch = defineActionTool({
     },
     list: { fields: ["status"], handler: billList },
     update: {
-      fields: ["id", "name", "amount", "category", "ledger_id", "note"],
+      fields: [
+        "id",
+        "name",
+        "amount",
+        "category",
+        "ledger_id",
+        "date",
+        "freq",
+        "interval",
+        "time",
+        "remind",
+        "note",
+      ],
       handler: billUpdate,
     },
     pause: { fields: ["id"], handler: billPause },
     resume: { fields: ["id"], handler: billResume },
+    delete: { fields: ["id"], handler: billDelete },
     pay: { fields: ["id", "match", "date"], handler: billPay },
   },
 });
@@ -284,13 +346,14 @@ registerModule({
       name: "bill",
       description:
         "周期账 / 订阅提醒：固定周期支出模板（话费、会员、物业费……）。到期按模板推「该交话费了 ¥50（通讯）」提醒（复用 schedule 的提醒链路）。" +
-        "action=add 建模板（name/amount/category/ledger_id/date=下次到期日，freq 默认 monthly；可选 request_id 幂等）；list 查看；update 改名称/金额/分类/账本/备注；" +
-        "pause 停用（不再提醒，历史入账不动）；resume 恢复；" +
+        "action=add 建模板（name/amount/category/ledger_id/date=下次到期日，freq 默认 monthly；可选 request_id 幂等）；list 查看（含提醒断开告警）；" +
+        "update 改名称/金额/分类/账本/到期日/周期/提醒时刻/提醒开关/备注；" +
+        "pause 停用（不再提醒，历史入账不动）；resume 恢复或重建已断开的提醒；delete 删除模板（取消关联提醒，历史入账不动）；" +
         "pay 一步完成「交了」：标记该期提醒完成并按模板金额/分类/账本入账，同一期重复调用只入一笔（返回 已处理）。" +
         "用户回「交了」时也可直接用 schedule complete {match|recent}，完成周期账提醒会自动入账。",
       inputSchema: {
         action: billDispatch.actionEnum(),
-        id: z.string().optional().describe("update/pause/resume/pay：模板 id"),
+        id: z.string().optional().describe("update/pause/resume/delete/pay：模板 id"),
         name: z.string().min(1).max(40).optional().describe("名称，如「话费」「视频会员」"),
         amount: z.number().positive().max(1_000_000).optional().describe("每期金额（元）"),
         category: z.string().min(1).max(20).optional().describe("入账分类，如「通讯」"),
@@ -300,7 +363,7 @@ registerModule({
           .regex(DATE_RE)
           .optional()
           .describe(
-            "add：下次到期日（也是每期的日号锚点；31 日的月付模板在小月按当月最后一天到期）；pay：指定入账的那一期，缺省自动取已到期未交的最早一期",
+            "add/update：下次到期日（也是每期的日号锚点；31 日的月付模板在小月按当月最后一天到期）；pay：指定入账的那一期，缺省自动取已到期未交的最早一期",
           ),
         freq: z.enum(["weekly", "monthly", "yearly"]).optional().describe("周期，默认 monthly"),
         interval: z
