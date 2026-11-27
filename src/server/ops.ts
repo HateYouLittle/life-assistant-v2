@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import type { DatabaseSync } from "node:sqlite";
 import { type Context, Hono } from "hono";
 import type { ResolvedConfig } from "../config.js";
-import { resolveIdentity } from "../core/auth.js";
+import { createIdentityResolver, type Identity } from "../core/auth.js";
 import { backupStatus } from "../core/backup.js";
 import { pingDatabase, probeWritable } from "../core/database.js";
 import {
@@ -267,6 +267,11 @@ export interface OpsAppOptions {
    * 结论对「现在是否健康」没有实质影响。测试可传更小的值。
    */
   readyzCacheMs?: number;
+  /**
+   * 预计算摘要的身份解析器（或带请求级缓存的解析函数）：与 createHttpHandler 限流层共享，
+   * 避免同一请求重复算 token 摘要。省略时按 config 构造一份。
+   */
+  resolveRequestIdentity?: (c: Context) => Identity | null;
 }
 
 interface JobRunSummary {
@@ -330,6 +335,10 @@ export function createOpsApp(
   opts: OpsAppOptions = {},
 ): Hono {
   const app = new Hono();
+  const fallbackResolver =
+    opts.resolveRequestIdentity === undefined
+      ? createIdentityResolver(config.webApiToken, config.profileTokens)
+      : null;
 
   // no-store 逐路由设置，而不用 app.use("*")：避免作为子应用挂载时顺带污染其它同级路由。
   const NO_STORE = {
@@ -339,11 +348,10 @@ export function createOpsApp(
 
   const requireMaster = (c: Context, routeLabel: string): Response | null => {
     // 只认 Authorization 头，不接受 ?token=：运维凭据不应出现在 URL/反代访问日志里。
-    const identity = resolveIdentity({
-      masterToken: config.webApiToken,
-      profileTokens: config.profileTokens,
-      authorization: c.req.header("Authorization"),
-    });
+    const identity =
+      opts.resolveRequestIdentity !== undefined
+        ? opts.resolveRequestIdentity(c)
+        : (fallbackResolver?.resolve(c.req.header("Authorization")) ?? null);
     if (identity === null) {
       incCounter("auth_failed_total");
       logger.warn(

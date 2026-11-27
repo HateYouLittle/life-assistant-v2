@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { describe, it } from "node:test";
-import { bindHost, loadConfig, parseProfileId, urlHost } from "../src/config.js";
+import { bindHost, defaultLogDir, loadConfig, parseProfileId, urlHost } from "../src/config.js";
 import { SECRET } from "./helpers.js";
 
 const BASE = { DATA_DIR: "/tmp/la-test", HERMES_PROFILE: "default" };
@@ -310,5 +310,20 @@ describe("config", () => {
       "空白 HERMES_PROFILE 按未设置处理",
     );
     assert.throws(() => loadConfig({ ...BASE, HERMES_PROFILE: "大写" }), /HERMES_PROFILE/);
+  });
+
+  it("默认 LOG_DIR 按平台推导（macOS / Linux XDG_STATE_HOME / Linux 默认）", () => {
+    assert.equal(
+      defaultLogDir("darwin", {}, "/Users/alice"),
+      "/Users/alice/Library/Logs/life-assistant",
+    );
+    assert.equal(
+      defaultLogDir("linux", {}, "/home/alice"),
+      "/home/alice/.local/state/life-assistant/logs",
+    );
+    assert.equal(
+      defaultLogDir("linux", { XDG_STATE_HOME: "/var/state" }, "/home/alice"),
+      "/var/state/life-assistant/logs",
+    );
   });
 });

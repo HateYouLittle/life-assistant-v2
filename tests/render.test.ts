@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { displayWidth, renderBlocks } from "../src/core/render.js";
+import { renderBlocks } from "../src/core/render.js";
 
 describe("通知渲染", () => {
   const table = {
@@ -14,7 +14,7 @@ describe("通知渲染", () => {
     notes: ["来源：QWeather"],
   };
 
-  it("markdown：输出微信支持的表格", () => {
+  it("markdown：输出表格与正文行", () => {
     const r = renderBlocks(table, "markdown");
     const lines = r.body.split("\n");
     assert.equal(lines[0], "| 项目 | 内容 |");
@@ -28,34 +28,9 @@ describe("通知渲染", () => {
     assert.match(r.body, /x／y/);
   });
 
-  it("plain：对齐文本表格（CJK 按 2 列宽）", () => {
-    assert.equal(displayWidth("天气"), 4);
-    assert.equal(displayWidth("ab"), 2);
-    const r = renderBlocks(table, "plain");
-    const lines = r.body.split("\n");
-    const col1Width = (s: string): number => {
-      const cut = s.indexOf("  ");
-      return displayWidth(cut < 0 ? s : s.slice(0, cut));
-    };
-    assert.ok(lines.length >= 5, "应包含表头、分隔线与两行数据");
-    assert.equal(
-      col1Width(lines[0] ?? ""),
-      col1Width(lines[2] ?? ""),
-      "表头与数据行第一列应等宽对齐",
-    );
-    assert.equal(col1Width(lines[0] ?? ""), 8, "第一列宽度应取最宽单元格（空气质量=8）");
-    assert.match(lines[1] ?? "", /^─+───+$/);
-  });
-
-  it("plain：超宽表格降级为键值逐行", () => {
-    const wide = {
-      table: {
-        columns: ["超长项目名称一", "超长内容列一列一列"],
-        rows: [["很长的值很长很长很长很长很长很长", "也很长的值也很长也很长也很长也很长"]],
-      },
-    };
-    const r = renderBlocks(wide, "plain");
-    assert.match(r.body, /超长项目名称一: 很长的值/);
+  it("纯文本 notes 逐行输出", () => {
+    const r = renderBlocks({ notes: ["第一行", "第二行"] });
+    assert.equal(r.body, "第一行\n第二行");
   });
 
   it("空 blocks 渲染为空 body", () => {

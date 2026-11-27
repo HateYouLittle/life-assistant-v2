@@ -111,8 +111,8 @@ function airTable(air: AirQuality): { columns: string[]; rows: string[][] } {
 async function airView(args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> {
   try {
     const place = await resolveToolPlace(ctx, args.city as string | undefined);
-    const { host, key } = requireQweather(ctx);
-    const air = await airQuality(ctx.db, host, key, place.loc);
+    const { host, auth } = requireQweather(ctx);
+    const air = await airQuality(ctx.db, host, auth, place.loc);
     return okJson({
       城市: place.loc.city,
       ...(place.travel === null ? {} : { 出行模式: travelModeField(place.travel) }),
@@ -184,8 +184,8 @@ async function travelSetAction(
   if (end < today) return fail(`出行计划结束日期不能早于今天（${today}）`);
   const windowDays = calendarDaysBetween(start, end) + 1;
   if (windowDays > 366) return fail(`出行窗口最长 366 天（当前 ${windowDays} 天）`);
-  const { host, key } = requireQweather(ctx);
-  const loc = await geoLookup(ctx.db, host, key, city);
+  const { host, auth } = requireQweather(ctx);
+  const loc = await geoLookup(ctx.db, host, auth, city);
   const plan: TravelPlan = {
     city: loc.city,
     cityId: loc.cityId,
@@ -209,8 +209,8 @@ async function currentAction(args: Record<string, unknown>, ctx: ToolContext): P
   const place = await resolveToolPlace(ctx, args.city as string | undefined);
   const loc = place.loc;
   const travel = place.travel === null ? {} : { 出行模式: travelModeField(place.travel) };
-  const { host, key } = requireQweather(ctx);
-  const cur = await currentWeather(ctx.db, host, key, loc);
+  const { host, auth } = requireQweather(ctx);
+  const cur = await currentWeather(ctx.db, host, auth, loc);
   return okJson({ 城市: loc.city, ...travel, 天气: weatherTable(cur) });
 }
 
@@ -221,9 +221,9 @@ async function forecastAction(
   const place = await resolveToolPlace(ctx, args.city as string | undefined);
   const loc = place.loc;
   const travel = place.travel === null ? {} : { 出行模式: travelModeField(place.travel) };
-  const { host, key } = requireQweather(ctx);
+  const { host, auth } = requireQweather(ctx);
   const days = (args.days as number) === 3 ? 3 : 7;
-  const list = await forecast(ctx.db, host, key, loc, days);
+  const list = await forecast(ctx.db, host, auth, loc, days);
   return okJson({ 城市: loc.city, ...travel, 预报: forecastTable(list) });
 }
 
@@ -231,8 +231,8 @@ async function alertAction(args: Record<string, unknown>, ctx: ToolContext): Pro
   const place = await resolveToolPlace(ctx, args.city as string | undefined);
   const loc = place.loc;
   const travel = place.travel === null ? {} : { 出行模式: travelModeField(place.travel) };
-  const { host, key } = requireQweather(ctx);
-  const list = await alerts(ctx.db, host, key, loc);
+  const { host, auth } = requireQweather(ctx);
+  const list = await alerts(ctx.db, host, auth, loc);
   if (list.length === 0) {
     const suffix = place.travel === null ? "" : `（${travelModeText(place.travel)}）`;
     return ok(`${loc.city}：当前无生效气象预警${suffix}`);

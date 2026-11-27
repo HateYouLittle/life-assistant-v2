@@ -366,6 +366,15 @@ function vacuumPreMigrationSnapshot(
   );
 }
 
+/** 只读检查已存在库的 schema_version（建表之前调用，避免对高版本库产生 WAL 写副作用） */
+function readExistingSchemaVersion(db: DatabaseSync): number | null {
+  const exists = db
+    .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'")
+    .get();
+  if (exists === undefined) return null;
+  return getSchemaVersion(db);
+}
+
 export function openDatabase(dbPath: string, opts: OpenDatabaseOptions = {}): DatabaseSync {
   mkdirSync(dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
@@ -373,6 +382,13 @@ export function openDatabase(dbPath: string, opts: OpenDatabaseOptions = {}): Da
     // busy_timeout 必须最先设置：并发打开旧库时 `journal_mode = WAL` 自己也可能撞 SQLITE_BUSY，
     // 此时还没有等待窗口（默认 0）会直接失败（Round2 R2-3 观察）。
     db.exec("PRAGMA busy_timeout = 5000");
+    // 先于任何写副作用（含 PRAGMA journal_mode = WAL）拒绝高版本库，防止旧版程序改动高版本库文件头。
+    const existingVersion = readExistingSchemaVersion(db);
+    if (existingVersion !== null && existingVersion > SCHEMA_VERSION) {
+      throw new Error(
+        `数据库 schema 版本 ${existingVersion} 高于当前程序支持的 ${SCHEMA_VERSION}，拒绝启动`,
+      );
+    }
     db.exec("PRAGMA journal_mode = WAL");
     db.exec("PRAGMA foreign_keys = ON");
     backupBeforeMigration(db, opts.backupDir, dbPath);

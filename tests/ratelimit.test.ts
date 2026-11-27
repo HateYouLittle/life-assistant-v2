@@ -133,6 +133,13 @@ describe("clientAddress / envClientAddress：反代与地址口径", () => {
       forwardedFor: "1.2.3.4, 10.0.0.1, 192.168.1.1",
     });
     assert.equal(clientAddress(chained, true), "1.2.3.4");
+
+    // 4. socket.remoteAddress 缺失时 fail-closed：不采信 XFF，返回 unknown
+    const missingRemote = {
+      headers: { "x-forwarded-for": "203.0.113.9" },
+      socket: {},
+    } as unknown as IncomingMessage;
+    assert.equal(clientAddress(missingRemote, true), "unknown");
   });
 
   it("过期桶重置后重新排到队尾，evictOldest 淘汰最旧插入的活跃桶", () => {

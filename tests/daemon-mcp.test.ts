@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createServer, request, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { describe, it } from "node:test";
-import { createHttpHandler, sweepSessions } from "../src/daemon.js";
+import { createHttpHandler, type HttpHandler } from "../src/daemon.js";
 import { cleanupTestEnv, makeTestEnv, type TestEnv } from "./helpers.js";
 
 /**
@@ -16,20 +16,24 @@ const TOKEN = "t".repeat(32);
 interface Harness {
   port: number;
   server: Server;
+  handler: HttpHandler;
   env: TestEnv;
   close(): Promise<void>;
 }
 
 async function startHarness(extraEnv: Record<string, string> = {}): Promise<Harness> {
   const env = makeTestEnv({ WEB_API_TOKEN: TOKEN, HOST: "0.0.0.0", ...extraEnv });
-  const server = createServer(createHttpHandler(env.config, env.db));
+  const handler = createHttpHandler(env.config, env.db);
+  const server = createServer(handler);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
   const port = (server.address() as AddressInfo).port;
   return {
     port,
     server,
+    handler,
     env,
     close: async () => {
+      handler.closeSessions();
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
       cleanupTestEnv(env);
@@ -201,7 +205,7 @@ describe("/mcp 鉴权", () => {
     const harness = await startHarness();
     try {
       const sessionId = await sessionOf(await rpc(harness.port, INIT));
-      const removed = sweepSessions(Date.now() + 3 * 3600 * 1000);
+      const removed = harness.handler.sweepSessions(Date.now() + 3 * 3600 * 1000);
       assert.ok(removed >= 1, "超过空闲阈值的会话应被回收");
       const after = await rpc(
         harness.port,

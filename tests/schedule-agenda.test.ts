@@ -129,7 +129,7 @@ describe("agendaForDate：简报议程", () => {
       assert.ok(items.every((item) => item.overdue === false));
       assert.ok(items.every((item) => item.event_date === D));
       // occurrence_key 可直接用于 complete/snooze/skip
-      assert.match(items[0]?.occurrence_key ?? "", /^2026-10-20T09:00#\d$/);
+      assert.match(items[0]?.occurrence_key ?? "", /^2026-10-20T09:00#-?\d+$/);
       assert.match(items[0]?.schedule_id ?? "", /^[0-9a-f]{8}$/);
     } finally {
       cleanupTestEnv(env);

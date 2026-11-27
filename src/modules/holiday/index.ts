@@ -70,7 +70,7 @@ export async function runWorkdayWatch(at?: DateTime): Promise<void> {
         // 补班提示只由本模块推送（早报已移除同义文案，见文件上方注释）；
         // dedupeKey 保持 `holiday:workday:<date>`：同一天重复跑仍只落一条。
         const name = holidayDayName(db, today) ?? "调休";
-        await publishProfile(db, rt.config, profileId, {
+        publishProfile(db, rt.config, profileId, {
           kind: "holiday.workday",
           title: `⚠️ 今天要补班（${name}调休）`,
           blocks: { notes: [`${today} 属${name}调休上班日`] },
@@ -96,7 +96,7 @@ export async function runWorkdayWatch(at?: DateTime): Promise<void> {
         } else if (upcomingWorkdays.length > 0) {
           notes.push(`调休上班日：${upcomingWorkdays.join("、")}`);
         }
-        await publishProfile(db, rt.config, profileId, {
+        publishProfile(db, rt.config, profileId, {
           kind: "holiday.period",
           title: `📅 ${period.name} 放假安排`,
           blocks: { notes },
@@ -120,7 +120,7 @@ export async function runWorkdayWatch(at?: DateTime): Promise<void> {
               : tomorrowType === "holiday"
                 ? `明天（${tomorrow}）仍是假期`
                 : `明天（${tomorrow}）假期结束`;
-        await publishProfile(db, rt.config, profileId, {
+        publishProfile(db, rt.config, profileId, {
           kind: "holiday.lastday",
           title: `${ending.name}假期最后一天`,
           blocks: { notes: [note] },

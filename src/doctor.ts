@@ -10,6 +10,7 @@ import {
   urlHost,
 } from "./config.js";
 import { BACKUP_STALE_HOURS, backupStatus } from "./core/backup.js";
+import { envWithDataDir, parseCliFlags } from "./core/cli.js";
 import { getSchemaVersion, SCHEMA_VERSION } from "./core/database.js";
 import { schemaFingerprint, storedSchemaFingerprint } from "./core/fingerprint.js";
 import { holidaySourceUrls, requiredYears } from "./core/holiday.js";
@@ -656,10 +657,21 @@ function main(): void {
   // 安全基线：doctor 首次运行时可能创建数据目录/库，必须在任何 mkdir/open 之前收紧 umask。
   // 只做 umask：自检的职责是诊断，不主动 chmod 用户现有的库/备份（避免「自检改权限」的意外）。
   applySecureUmask();
-  const args = process.argv.slice(2);
-  const network = args.includes("--network");
-  const live = args.includes("--live");
-  runDoctor(process.env, { network, live })
+  let parsed: ReturnType<typeof parseCliFlags>;
+  try {
+    parsed = parseCliFlags(process.argv.slice(2), {
+      booleans: ["network", "live"],
+      values: ["data-dir"],
+    });
+  } catch (e) {
+    console.error(`自检失败：${e instanceof Error ? e.message : String(e)}`);
+    process.exitCode = 1;
+    return;
+  }
+  const network = parsed.booleans.network === true;
+  const live = parsed.booleans.live === true;
+  const env = envWithDataDir(process.env, parsed.values["data-dir"]);
+  runDoctor(env, { network, live })
     .then((report) => {
       console.log("Life Assistant 自检\n");
       for (const check of report.checks) {

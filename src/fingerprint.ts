@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { loadConfig } from "./config.js";
+import { envWithDataDir, parseCliFlags } from "./core/cli.js";
 import { getSchemaVersion, openDatabase, SCHEMA_VERSION } from "./core/database.js";
 import { schemaFingerprint, storedSchemaFingerprint } from "./core/fingerprint.js";
 import { applyCliSecurityBaseline } from "./core/security.js";
@@ -39,7 +40,8 @@ function readStoredBefore(dbPath: string): StoredBefore {
 
 function main(): void {
   try {
-    const config = loadConfig(process.env);
+    const parsed = parseCliFlags(process.argv.slice(2), { values: ["data-dir"] });
+    const config = loadConfig(envWithDataDir(process.env, parsed.values["data-dir"]));
     // 安全基线必须在任何 mkdir/open 之前：本次打开可能前滚 schema 并落迁移前快照。
     // 库不存在时本命令会新建空库 —— 这种「DATA_DIR 可能写错」的情况只收紧 umask，
     // 不 chmod 用户写错指向的无关目录（Round2 R2-2）。

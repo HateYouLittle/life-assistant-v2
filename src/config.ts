@@ -3,7 +3,7 @@ import { isAbsolute, join } from "node:path";
 import cron from "node-cron";
 import { z } from "zod";
 import { logger } from "./core/logger.js";
-import { type QweatherAuth, setQweatherAuth } from "./core/qweather.js";
+import type { QweatherAuth } from "./core/qweather.js";
 import {
   createJwtSigner,
   JWT_DEFAULT_TTL_SECONDS,
@@ -60,7 +60,6 @@ export interface ResolvedConfig {
   /** 反向代理后信任 X-Forwarded-For 第一个地址（TRUST_PROXY，默认 false） */
   trustProxy: boolean;
   qweatherHost?: string;
-  qweatherKey?: string;
   /** 实际使用的认证方式：JWT 优先，其次 API KEY；未配置 QWeather 时为 undefined。 */
   qweatherAuth?: QweatherAuth;
   defaultCity: string;
@@ -280,11 +279,6 @@ function readJwtCredentials(
 
 interface QweatherResolution {
   host?: string;
-  /**
-   * 传给天气工具的 API KEY。JWT-only 时为空串，仅用于让下游「qweatherKey !== undefined
-   * 即已配置」的判定成立；JWT 模式下该值不参与请求签名。
-   */
-  key?: string;
   auth?: QweatherAuth;
 }
 
@@ -341,10 +335,10 @@ function resolveQweather(env: NodeJS.ProcessEnv): QweatherResolution {
       mode: "jwt",
       signer: createJwtSigner({ ...jwt.value, ttlSeconds }),
     };
-    return { host, key: apiKey ?? "", auth };
+    return { host, auth };
   }
   if (apiKey !== undefined) {
-    return { host, key: apiKey, auth: { mode: "key", apiKey } };
+    return { host, auth: { mode: "key", apiKey } };
   }
   throw new Error(
     "QWEATHER_API_HOST 已配置，但缺少认证凭据：QWEATHER_KEY 与 QWEATHER_JWT_* 必须同时设置其一",
@@ -419,7 +413,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ResolvedConfig
   // 反代（Lucky/nginx）后面关闭信任：只有显式开启才采信 X-Forwarded-For 做限流/日志。
   const trustProxy = parseBooleanFlag(env.TRUST_PROXY, "TRUST_PROXY", false);
 
-  const { host: qweatherHost, key: qweatherKey, auth: qweatherAuth } = resolveQweather(env);
+  const { host: qweatherHost, auth: qweatherAuth } = resolveQweather(env);
 
   const dailyBriefCron = fiveFieldCron(
     "DAILY_BRIEF_CRON",
@@ -432,7 +426,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ResolvedConfig
     env.EVENING_BRIEF_CRON?.trim() || "0 21 * * *",
   );
 
-  const logDirRaw = env.LOG_DIR?.trim() || join(homedir(), "Library/Logs/life-assistant");
+  const logDirRaw = env.LOG_DIR?.trim() || defaultLogDir(process.platform, env);
   const logMaxMbRaw = env.LOG_MAX_MB?.trim() || "20";
   const logMaxMb = Number(logMaxMbRaw);
   if (!Number.isInteger(logMaxMb) || logMaxMb < 1 || logMaxMb > 1024) {
@@ -503,8 +497,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ResolvedConfig
   if (!logLevel.success) throw new Error(`LOG_LEVEL 不合法: ${logLevelRaw}`);
 
   const profileRouteSecrets = parseSecrets(env.PROFILE_ROUTE_SECRETS_JSON);
-  // 所有配置项校验通过后才写入模块级状态，避免失败的 loadConfig() 污染全局 QWeather 认证
-  setQweatherAuth(qweatherAuth ?? null);
   if (qweatherAuth !== undefined) {
     logger.info(
       qweatherAuth.mode === "jwt"
@@ -528,7 +520,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ResolvedConfig
     rateLimitPerMinute,
     trustProxy,
     qweatherHost,
-    qweatherKey,
     qweatherAuth,
     defaultCity: env.DEFAULT_CITY?.trim() || "北京",
     profileRouteSecrets,
@@ -573,3 +564,21 @@ export function urlHost(host: string): string {
 
 /** 部署自身 profile 的缺省名（HERMES_PROFILE 未设置时） */
 export const DEFAULT_DEPLOYMENT_PROFILE = "default";
+
+/**
+ * 按平台推导默认日志目录（未显式设置 LOG_DIR 时）：
+ * - macOS：~/Library/Logs/life-assistant（兼容 launchd）；
+ * - Linux 及其他：$XDG_STATE_HOME/life-assistant/logs 或 ~/.local/state/life-assistant/logs。
+ */
+export function defaultLogDir(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+  home: string = homedir(),
+): string {
+  if (platform === "darwin") return join(home, "Library/Logs/life-assistant");
+  const xdgState = env.XDG_STATE_HOME?.trim();
+  if (xdgState !== undefined && xdgState !== "") {
+    return join(xdgState, "life-assistant/logs");
+  }
+  return join(home, ".local/state/life-assistant/logs");
+}

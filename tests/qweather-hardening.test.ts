@@ -18,7 +18,8 @@ import {
   resetQweatherStateForTests,
   setQweatherDepsForTests,
 } from "../src/core/qweather.js";
-import { todayIso } from "../src/time.js";
+import { DateTime } from "luxon";
+import { TZ, todayIso } from "../src/time.js";
 import { localDayStart, v1Current, v1Daily, v1Day } from "./helpers.js";
 
 /**
@@ -150,8 +151,8 @@ describe("QWeather：短 TTL 缓存", () => {
       },
       async () => {
         await currentWeather(db, HOST, KEY, LOC);
-        await forecast(db, HOST, KEY, LOC, 7);
         await forecast(db, HOST, KEY, LOC, 3);
+        await forecast(db, HOST, KEY, LOC, 7);
         await alerts(db, HOST, KEY, LOC);
         await airQuality(db, HOST, KEY, LOC);
       },
@@ -166,6 +167,29 @@ describe("QWeather：短 TTL 缓存", () => {
       "qweather:daily:7:101020100",
       "qweather:now:101020100",
     ]);
+    db.close();
+  });
+
+  it("7 天预报缓存可直接满足 3 天预报，零上游请求并截取前 3 天", async () => {
+    const db = makeDb();
+    const base = DateTime.fromISO(todayIso(), { zone: TZ });
+    const sevenDays = Array.from({ length: 7 }, (_, idx) => {
+      const date = base.plus({ days: idx }).toISODate() as string;
+      return v1Day({ start: localDayStart(date), tMax: 20 + idx, tMin: 10 + idx });
+    });
+    await withFetch(
+      () => jsonResponse(v1Daily(sevenDays)),
+      async (calls) => {
+        const res7 = await forecast(db, HOST, KEY, LOC, 7);
+        assert.equal(res7.length, 7);
+        assert.equal(calls.length, 1);
+
+        const res3 = await forecast(db, HOST, KEY, LOC, 3);
+        assert.equal(calls.length, 1, "3 天预报应直接复用未过期的 7 天缓存，不得穿透上游");
+        assert.equal(res3.length, 3);
+        assert.deepEqual(res3, JSON.parse(JSON.stringify(res7.slice(0, 3))));
+      },
+    );
     db.close();
   });
 

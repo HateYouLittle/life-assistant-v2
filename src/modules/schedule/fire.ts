@@ -7,6 +7,7 @@ import { logger } from "../../core/logger.js";
 import { anniversaryMilestoneText, countdownText } from "./anniversary.js";
 import {
   ESCALATION_SUFFIX,
+  ONCE_FOLLOWUP_SUFFIX,
   RESEND_SUFFIX,
   type ScheduleRow,
   escalationStepOf,
@@ -15,6 +16,7 @@ import {
   parseEscalation,
   parseOffsets,
 } from "./validate.js";
+export { ONCE_FOLLOWUP_SUFFIX };
 import {
   isNormalReminderKey,
   materializeSchedule,
@@ -157,8 +159,6 @@ export function expireStaleRecurringTodos(db: DatabaseSync, at: DateTime = now()
 
 /** 一次性待办次日跟进询问的触发小时（本地 09:00） */
 export const ONCE_FOLLOWUP_HOUR = 9;
-/** 次日跟进询问落库的派生 key 后缀，既防重又让 complete {recent:true} 可直接命中 */
-export const ONCE_FOLLOWUP_SUFFIX = ":followup";
 
 /**
  * 一次性待办次日主动询问：昨天的公历一次性待办（无循环、无 escalation）仍处于 active，
@@ -250,7 +250,7 @@ export function expireStaleOnceTodos(db: DatabaseSync, at: DateTime = now()): nu
     )
     .all(yesterday) as { id: string; title: string }[];
   if (rows.length === 0) return 0;
-  const ts = nowIso();
+  const ts = at.toUTC().toISO() ?? nowIso();
   const update = db.prepare(
     `UPDATE schedules SET status = 'cancelled', next_run_at = NULL, updated_at = ?
      WHERE id = ? AND status = 'active'`,
@@ -274,8 +274,8 @@ export function expireStaleOnceTodos(db: DatabaseSync, at: DateTime = now()): nu
 }
 
 /** 错过补发清理：每个日程只保留最近一次过期的 pending，其余取消 */
-export function catchupSweep(db: DatabaseSync): void {
-  const cutoff = now().minus({ minutes: CATCHUP_GRACE_MINUTES }).toUTC().toISO() ?? nowIso();
+export function catchupSweep(db: DatabaseSync, at: DateTime = now()): void {
+  const cutoff = at.minus({ minutes: CATCHUP_GRACE_MINUTES }).toUTC().toISO() ?? nowIso();
   const groups = db
     .prepare(
       `SELECT schedule_id, COUNT(*) AS n FROM occurrences
@@ -340,12 +340,12 @@ interface DueRow {
 }
 
 /**
- * 正常提醒行的 key 形如 `<date>T<HH:MM>#<序号>`；校验其时刻是否与当前排期一致。
+ * 正常提醒行的 key 形如 `<date>T<HH:MM>#<偏移分钟>`（兼容旧 `#<序号>`）；校验其时刻是否与当前排期一致。
  * 派生行的父行不再限定 #0（见 fireDue 的派生逻辑），但仍要挡住在改 time 之后残留的旧行：
  * 旧 key 里的时刻与新排期对不上。
  */
 function parentMatchesScheduleTime(key: string, time: string): boolean {
-  const matched = /T(\d{2}:\d{2})#\d+$/.exec(key);
+  const matched = /T(\d{2}:\d{2})#-?\d+$/.exec(key);
   return matched !== null && matched[1] === time;
 }
 
@@ -356,9 +356,12 @@ function parentMatchesScheduleTime(key: string, time: string): boolean {
  */
 function isSnoozedRow(schedule: ScheduleRow, occ: DueRow): boolean {
   if (!isNormalReminderKey(occ.occurrence_key)) return false;
-  const matched = /#(\d+)$/.exec(occ.occurrence_key);
+  const matched = /#(-?\d+)$/.exec(occ.occurrence_key);
   if (matched === null) return false;
-  const offset = parseOffsets(schedule.remind_offsets_json)[Number(matched[1])];
+  const tag = Number(matched[1]);
+  const offsets = parseOffsets(schedule.remind_offsets_json);
+  // 新格式用偏移分钟值本身（如 #-30、#0）；兼容历史库按数组下标存的旧行（如 #1）
+  const offset = offsets.includes(tag) ? tag : tag >= 0 ? offsets[tag] : undefined;
   if (offset === undefined) return false;
   const expected = DateTime.fromISO(occ.event_at).plus({ minutes: offset }).toUTC().toISO();
   return expected !== occ.due_at;
@@ -717,7 +720,7 @@ export async function tickSchedules(
   db: DatabaseSync,
   fetchYear?: (url: string) => Promise<unknown>,
 ): Promise<void> {
-  catchupSweep(db);
+  catchupSweep(db, at);
   const expired = expireStaleRecurringTodos(db, at);
   if (expired > 0) logger.info(`循环待办过期作废 ${expired} 条（前一天及更早未完成的发生）`);
   await followupYesterdayOnceTodos(db, services, at);
@@ -736,7 +739,7 @@ export async function tickSchedules(
     // 曾经这里直接抛出，结果是该行之后的**所有**日程都不再产生 occurrence，
     // 且每分钟重复抛错，直到有人手改数据库。
     try {
-      materializeSchedule(db, row);
+      materializeSchedule(db, row, { nowAt: at });
     } catch (e) {
       logger.warn(`日程「${row.title}」(${row.id}) 物化失败，已跳过: ${errorMessage(e)}`);
     }
@@ -758,7 +761,7 @@ export async function tickSchedules(
   // 把此前按星期兜底物化的 pending 行按新 dayType 复核一次（每进程每个年度一次）。
   // 放在 ensureYears 之后：本轮刚抓回来的数据必须参与复核，否则要等下一分钟。
   try {
-    recheckCrossYearOnce(db);
+    recheckCrossYearOnce(db, at);
   } catch (e) {
     logger.warn(`跨年节假日复核异常: ${errorMessage(e)}`);
   }

@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { loadConfig } from "./config.js";
 import { runBackup } from "./core/backup.js";
+import { envWithDataDir, parseCliFlags } from "./core/cli.js";
 import { applyCliSecurityBaseline } from "./core/security.js";
 
 /**
@@ -12,16 +13,11 @@ import { applyCliSecurityBaseline } from "./core/security.js";
 export { runBackup };
 
 function main(): void {
-  const args = process.argv.slice(2);
-  const env = { ...process.env };
-  const dirIndex = args.indexOf("--data-dir");
-  if (dirIndex >= 0 && args[dirIndex + 1] !== undefined) {
-    env.DATA_DIR = args[dirIndex + 1] as string;
-  }
   // 与 cleanup-preview 同一口径：不抛裸堆栈，输出里带上库与目标路径，
   // 用户才能判断是配置错、库损坏，还是留下了垃圾备份
   try {
-    const config = loadConfig(env);
+    const parsed = parseCliFlags(process.argv.slice(2), { values: ["data-dir"] });
+    const config = loadConfig(envWithDataDir(process.env, parsed.values["data-dir"]));
     // 安全基线必须在建备份目录/写备份文件之前：CLI 没有 daemon 启动时那套 umask 收紧。
     // 库不存在时 runBackup 会抛 MissingDatabaseError 且不建目录 —— 这种「DATA_DIR 可能写错」
     // 的情况下只收紧 umask，不对无关目录做 chmod（Round2 R2-2）。

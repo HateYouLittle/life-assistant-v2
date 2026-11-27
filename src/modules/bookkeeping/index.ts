@@ -494,9 +494,19 @@ function expenseList(args: Record<string, unknown>, ctx: ToolContext): ToolResul
     typeof rawOffset === "number" && Number.isFinite(rawOffset)
       ? Math.max(0, Math.trunc(rawOffset))
       : 0;
+  const rawCategory = typeof args.category === "string" ? args.category.trim() : "";
+  let categories: string[] | undefined;
+  if (rawCategory !== "") {
+    const scope = categoryScopeForLedger(resolved, ctx.profileId);
+    const normalized = normalizeCategory(db, scope, rawCategory);
+    categories = normalized === rawCategory ? [rawCategory] : [normalized, rawCategory];
+  }
+  const keyword = typeof args.keyword === "string" ? args.keyword.trim() : undefined;
   const page = listExpenses(db, ledgerId, {
     ...expenseRange(args),
     by: args.by as string | undefined,
+    categories,
+    keyword: keyword === "" ? undefined : keyword,
     limit: args.limit as number | undefined,
     offset,
   });
@@ -523,7 +533,7 @@ function expenseSummary(args: Record<string, unknown>, ctx: ToolContext): ToolRe
   const resolved = readLedger(args, ctx, "summary");
   if (typeof resolved === "string") return fail(resolved);
   const ledgerId = resolved.id;
-  // 未指定区间时默认「本自然月全月」：与看板、预算对照同一口径（含月内已录入的未来日），
+  // 未指定区间时默认「本自然月全月」：与预算对照同一口径（含月内已录入的未来日），
   // 用户问「这个月花了多少」只有一个答案
   const range = expenseRange(args, monthRange(todayIso().slice(0, 7)));
   const summary = summarizeExpenses(db, ledgerId, {
@@ -551,24 +561,36 @@ function expenseUpdate(args: Record<string, unknown>, ctx: ToolContext): ToolRes
   const db = ctx.db;
   const id = args.id as string | undefined;
   if (id === undefined) return fail("update 需要 id（可从 expense {action:'list'} 获取）");
-  // 编辑只更正字段，不支持把账目挪到另一个账本；显式传 ledger_id 时给出可操作提示
-  if (args.ledger_id !== undefined) {
-    return fail("update 不支持更换账本（要换账本请删除后重新记账）");
-  }
   // 与 delete 同口径：先取账目，再按所属账本判可见性；不可见一律报「账本不存在」
   const existing = getExpense(db, id);
   if (existing === undefined) return fail(`账目不存在: ${id}`);
   const ledger = getVisibleLedger(db, existing.ledger_id, ctx.profileId);
   if (ledger === undefined) return fail(`账本不存在: ${existing.ledger_id}`);
   if (ledger.archived_at !== null) return fail(`账本已归档: ${ledger.name}`);
+  const ledgerIdArg = args.ledger_id;
+  let targetLedger = ledger;
+  if (ledgerIdArg !== undefined) {
+    if (typeof ledgerIdArg !== "string") return fail(`账本不存在: ${String(ledgerIdArg)}`);
+    const found = getVisibleLedger(db, ledgerIdArg, ctx.profileId);
+    if (found === undefined) return fail(`账本不存在: ${ledgerIdArg}`);
+    if (found.archived_at !== null) return fail(`账本已归档: ${found.name}`);
+    targetLedger = found;
+  }
   const amount = args.amount as number | undefined;
   const category = args.category as string | undefined;
   const note = args.note as string | undefined;
   const date = args.date as string | undefined;
-  if (amount === undefined && category === undefined && note === undefined && date === undefined) {
-    return fail("update 需要至少一个待改字段：amount / category / note / date");
+  if (
+    ledgerIdArg === undefined &&
+    amount === undefined &&
+    category === undefined &&
+    note === undefined &&
+    date === undefined
+  ) {
+    return fail("update 需要至少一个待改字段：ledger_id / amount / category / note / date");
   }
   const patch: ExpensePatch = {};
+  if (ledgerIdArg !== undefined) patch.ledgerId = targetLedger.id;
   if (amount !== undefined) {
     // 元 → 分：与 add 同口径（0.01 元起、上限 100 万元），非法值在进入 service 前拦下
     const cents = Math.round(amount * 100);
@@ -580,12 +602,12 @@ function expenseUpdate(args: Record<string, unknown>, ctx: ToolContext): ToolRes
   if (category !== undefined) patch.category = category;
   if (note !== undefined) patch.note = note;
   if (date !== undefined) patch.spentOn = date;
-  // 与 add 同一套分类字典：update 显式传 category 时也要把别名归一成标准名
+  // 与 add 同一套分类字典：按目标账本范围归一分类别名
   const entry = updateExpenseChecked(db, ctx.profileId, id, patch);
   return okJson({
     已更新: {
       id: entry.id,
-      账本: ledger.name,
+      账本: targetLedger.name,
       金额: `¥${centsToYuan(entry.amount_cents)}`,
       分类: entry.category,
       日期: entry.spent_on,
@@ -663,7 +685,7 @@ const expenseDispatch = defineActionTool({
       handler: expenseAdd,
     },
     list: {
-      fields: ["ledger_id", "month", "from", "to", "by", "limit", "offset"],
+      fields: ["ledger_id", "month", "from", "to", "by", "category", "keyword", "limit", "offset"],
       handler: expenseList,
     },
     // summary 也支持 by（按记账人过滤），与 list 同口径
@@ -728,7 +750,7 @@ registerModule({
     {
       name: "expense",
       description:
-        "支出记账：add 记一笔（amount 元必填；ledger_id 可选，缺省按「默认账本 → 唯一可写账本」解析；可选 category/note/date/request_id；记账不发推送通知；未显式传 category 时回执附「常用分类」）；list 明细（可按 month/from/to/by 过滤）；summary 汇总（按分类与记账人；不传区间默认本自然月全月）；update 更正一笔（id + amount/category/note/date 至少一个，只改显式传入的字段）；delete 删除记错的一笔（id 从 list 获取）；export 导出 CSV（可选 ledger_id 与 month，默认当月；表头「日期,账本,分类,金额(元),备注,记账人」，UTF-8 BOM；单次上限 2000 行，超出时 已截断=true 并给出总行数）；set_default_ledger 设置/查看默认账本（传 ledger_id 设置，不传则返回当前默认账本）；categories 列出分类字典（默认家庭账本全家共享字典，personal=true 查个人账本私有字典；含标准名+别名+近 90 天笔数/金额）；category_alias 维护别名（category + alias 添加，remove=true 删除；默认维护家庭共享字典，personal=true 维护个人私有字典；别名命中后 add/update 会自动归一成标准名，未知分类仍按自由文本保存）。list 支持 offset 分页（回执带 已返回/偏移/匹配总数/还有更多）。仅能操作当前 Profile 可见的账本（家庭账本或自己的个人账本）。幂等：add 传 request_id 后，同一人用同一个 request_id 重试不会重复记账，返回原记录并附「已存在: true」。CSV 导出对以 = + - @ 或制表符/回车开头的文本单元格做公式注入中和。month 与 from/to 互斥（同时传会报错）；from/to 只给一边就是半边区间（只给 from = [from, 将来)，只给 to = (过去, to]），两个 action 口径一致；默认区间只在 month/from/to **都不传**时生效（summary 默认「本自然月全月」，list 不传时不限区间）。金额只支持支出，单位为元。各 action 只接受自己的参数：传其它 action 的字段（如 export 传 by/limit、add 传 ledger 简写）会明确报错，不静默忽略。",
+        "支出记账：add 记一笔（amount 元必填；ledger_id 可选，缺省按「默认账本 → 唯一可写账本」解析；可选 category/note/date/request_id；记账不发推送通知；未显式传 category 时回执附「常用分类」）；list 明细（可按 month/from/to/by/category/keyword 过滤）；summary 汇总（按分类与记账人；不传区间默认本自然月全月）；update 更正一笔（id + ledger_id/amount/category/note/date 至少一个，只改显式传入的字段，支持迁至其它可见活跃账本）；delete 删除记错的一笔（id 从 list 获取）；export 导出 CSV（可选 ledger_id 与 month，默认当月；表头「日期,账本,分类,金额(元),备注,记账人」，UTF-8 BOM；单次上限 2000 行，超出时 已截断=true 并给出总行数）；set_default_ledger 设置/查看默认账本（传 ledger_id 设置，不传则返回当前默认账本）；categories 列出分类字典（默认家庭账本全家共享字典，personal=true 查个人账本私有字典；含标准名+别名+近 90 天笔数/金额）；category_alias 维护别名（category + alias 添加，remove=true 删除；默认维护家庭共享字典，personal=true 维护个人私有字典；别名命中后 add/update 会自动归一成标准名，未知分类仍按自由文本保存）。list 支持 offset 分页（回执带 已返回/偏移/匹配总数/还有更多）。仅能操作当前 Profile 可见的账本（家庭账本或自己的个人账本）。幂等：add 传 request_id 后，同一人用同一个 request_id 重试不会重复记账，返回原记录并附「已存在: true」。CSV 导出对以 = + - @ 或制表符/回车开头的文本单元格做公式注入中和。month 与 from/to 互斥（同时传会报错）；from/to 只给一边就是半边区间（只给 from = [from, 将来)，只给 to = (过去, to]），两个 action 口径一致；默认区间只在 month/from/to **都不传**时生效（summary 默认「本自然月全月」，list 不传时不限区间）。金额只支持支出，单位为元。各 action 只接受自己的参数：传其它 action 的字段（如 export 传 by/limit、add 传 ledger 简写）会明确报错，不静默忽略。",
       inputSchema: {
         action: expenseDispatch.actionEnum(),
         id: z.string().optional().describe("update/delete 时的账目 id（从 list 获取）"),
@@ -736,7 +758,7 @@ registerModule({
           .string()
           .optional()
           .describe(
-            "账本 id；可选，缺省走默认账本（默认账本 → 唯一可写账本）；set_default_ledger 时传它指定默认账本",
+            "账本 id；可选，缺省走默认账本（默认账本 → 唯一可写账本）；update 时传它可将账目迁至目标活跃账本；set_default_ledger 时传它指定默认账本",
           ),
         ledger: z.string().optional().describe("set_default_ledger 的简写参数，等价于 ledger_id"),
         request_id: z
@@ -753,7 +775,16 @@ registerModule({
           .max(1_000_000)
           .optional()
           .describe("金额（元）；add 必填，update 时不传则不改"),
-        category: z.string().max(20).optional().describe("分类；update 时不传则不改"),
+        category: z
+          .string()
+          .max(20)
+          .optional()
+          .describe("分类；list 时按分类过滤（命中别名会自动匹配标准名），update 时不传则不改"),
+        keyword: z
+          .string()
+          .max(100)
+          .optional()
+          .describe("list 时按备注或分类关键词过滤（不区分大小写）"),
         note: z.string().max(200).optional().describe("备注；update 传空串可清空，不传则不改"),
         date: z
           .string()

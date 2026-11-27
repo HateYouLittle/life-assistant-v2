@@ -12,6 +12,7 @@ import { DatabaseSync } from "node:sqlite";
 import { DateTime } from "luxon";
 import { loadConfig, type ResolvedConfig } from "./config.js";
 import { backupStatus, verifyDatabaseFile } from "./core/backup.js";
+import { envWithDataDir, parseCliFlags } from "./core/cli.js";
 import { SCHEMA_VERSION, uniqueFilePath } from "./core/database.js";
 import { acquireDaemonLock, daemonLockPath, inspectDaemonLock } from "./core/lock.js";
 import { logger } from "./core/logger.js";
@@ -302,66 +303,25 @@ export function runRestore(config: ResolvedConfig, opts: RestoreOptions = {}): R
   }
 }
 
-interface CliArgs {
-  file?: string;
-  latest: boolean;
-  dryRun: boolean;
-  dataDir?: string;
-}
-
-function parseArgs(argv: readonly string[]): CliArgs {
-  const args: CliArgs = { latest: false, dryRun: false };
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i] ?? "";
-    switch (arg) {
-      case "--file": {
-        const value = argv[i + 1];
-        if (value === undefined || value === "") throw new Error("--file 需要一个备份文件路径");
-        args.file = value;
-        i += 1;
-        break;
-      }
-      case "--latest":
-        args.latest = true;
-        break;
-      case "--dry-run":
-        args.dryRun = true;
-        break;
-      case "--data-dir": {
-        const value = argv[i + 1];
-        if (value === undefined || value === "") throw new Error("--data-dir 需要一个目录路径");
-        args.dataDir = value;
-        i += 1;
-        break;
-      }
-      default:
-        throw new Error(
-          `未知参数: ${arg}（可用：--file <path>、--latest、--dry-run、--data-dir <path>）`,
-        );
-    }
-  }
-  if (args.file !== undefined && args.latest) {
+function main(): void {
+  const parsed = parseCliFlags(process.argv.slice(2), {
+    booleans: ["latest", "dry-run"],
+    values: ["file", "data-dir"],
+  });
+  const file = parsed.values.file;
+  const latest = parsed.booleans.latest === true;
+  const dryRun = parsed.booleans["dry-run"] === true;
+  if (file !== undefined && latest) {
     throw new Error("--file 与 --latest 不能同时使用");
   }
-  return args;
-}
-
-function main(): void {
-  const args = parseArgs(process.argv.slice(2));
   // 与 src/backup.ts 同口径：--data-dir 覆盖 env 的 DATA_DIR，其余配置照常从 .env 读
-  const env = { ...process.env };
-  if (args.dataDir !== undefined) env.DATA_DIR = args.dataDir;
-  const config = loadConfig(env);
+  const config = loadConfig(envWithDataDir(process.env, parsed.values["data-dir"]));
   // 这里只收紧进程 umask（不碰任何现有文件）：恢复过程会新建备份目录/留底文件，需要 0600/0700。
   // 对**已有**数据目录/库/备份的 chmod 推迟到 runRestore 内、前置校验全部通过之后（R3-2）：
   // 目标备份不存在/校验失败/daemon 在跑/锁损坏/dry-run 等失败路径不得改动任何权限元数据。
   applySecureUmask();
 
-  const result = runRestore(config, {
-    file: args.file,
-    latest: args.latest,
-    dryRun: args.dryRun,
-  });
+  const result = runRestore(config, { file, latest, dryRun });
 
   console.log("Life Assistant 数据库恢复\n");
   console.log(`数据目录：${config.dataDir}`);
@@ -383,7 +343,9 @@ function main(): void {
   } else {
     console.log("恢复前当前库不存在，未生成留底文件。");
   }
-  console.log("恢复完成。请启动 daemon 并打开状态页确认：systemctl start life-assistant");
+  console.log(
+    "恢复完成。请启动 daemon 并运行 `npm run doctor -- --live` 确认：systemctl start life-assistant",
+  );
 }
 
 const isDirectRun = /restore\.(?:ts|js)$/.test(process.argv[1]?.replace(/\\/g, "/") ?? "");

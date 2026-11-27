@@ -1,9 +1,9 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 
 /**
- * 单 token 鉴权（/api/* 与 /mcp 共用）。
+ * Token 鉴权（/mcp、/metrics、/api/jobs 共用）。
  * WEB_API_TOKEN 未配置时不启用鉴权（默认只绑定回环地址）；
- * 绑定非回环地址时 config 层强制要求该 token，两条路径都不会再有裸露入口。
+ * 绑定非回环地址时 config 层强制要求该 token，避免裸露入口。
  */
 
 /** 从 Authorization 头取 Bearer token */
@@ -15,18 +15,7 @@ export function bearerToken(authorization: string | undefined): string | undefin
 }
 
 /**
- * 固定长度比较：先各自 SHA-256 再 timingSafeEqual。
- * 直接比较原文时 `a.length === b.length` 会提前返回，泄漏预期 token 的长度。
- */
-function matches(expected: string, presented: string | undefined): boolean {
-  if (presented === undefined) return false;
-  const a = createHash("sha256").update(expected).digest();
-  const b = createHash("sha256").update(presented).digest();
-  return timingSafeEqual(a, b);
-}
-
-/**
- * 请求身份：master（看板/运维，允许 X-Hermes-Profile 自报）或某个 Profile（每人一个 token）。
+ * 请求身份：master（运维/Hermes stdio 壳，允许 X-Hermes-Profile 自报）或某个 Profile（每人一个 token）。
  * 未配置任何 token 时返回 master，保持「回环地址零配置可用」的旧行为。
  */
 export type Identity = { kind: "master" } | { kind: "profile"; profileId: string };
@@ -35,8 +24,12 @@ export interface IdentityInput {
   masterToken?: string;
   profileTokens?: Record<string, string>;
   authorization?: string;
-  /** 仅状态页/只读 API 支持 ?token= 引导；/mcp 不允许把凭据放进 URL */
   queryToken?: string;
+}
+
+export interface IdentityResolver {
+  /** 解析身份（单次请求只哈希传入凭据一次，配置侧 token 摘要在构造时已预计算） */
+  resolve(authorization: string | undefined, queryToken?: string): Identity | null;
 }
 
 function digest(token: string): Buffer {
@@ -49,35 +42,47 @@ export function tokenFingerprint(token: string): string {
 }
 
 /**
- * 解析身份。对比必须走完全部候选（不提前 return），否则「命中第几个」会泄漏时间差。
- * 同时命中 master 与某个 Profile 时以 Profile 为准（配置层已禁止两者相同，属防御性处理）。
+ * 构造预计算摘要的身份解析器：在构造时一次性对 master/profile token 计算 SHA-256 摘要，
+ * 避免每个请求重复哈希全部配置 token。对比仍遍历全部候选（不提前 return），防止时序泄漏。
  */
-export function resolveIdentity(input: IdentityInput): Identity | null {
-  const profiles = input.profileTokens ?? {};
-  const hasTokens = input.masterToken !== undefined || Object.keys(profiles).length > 0;
-  if (!hasTokens) return { kind: "master" };
-  const presented = bearerToken(input.authorization) ?? input.queryToken;
-  if (presented === undefined) return null;
-  const presentedDigest = digest(presented);
-  let matched: Identity | null = null;
-  if (
-    input.masterToken !== undefined &&
-    timingSafeEqual(presentedDigest, digest(input.masterToken))
-  ) {
-    matched = { kind: "master" };
-  }
-  for (const [profileId, token] of Object.entries(profiles)) {
-    if (timingSafeEqual(presentedDigest, digest(token))) matched = { kind: "profile", profileId };
-  }
-  return matched;
+export function createIdentityResolver(
+  masterToken?: string,
+  profileTokens?: Record<string, string>,
+): IdentityResolver {
+  const masterDigest = masterToken === undefined ? null : digest(masterToken);
+  const profileDigests = Object.entries(profileTokens ?? {}).map(([profileId, token]) => ({
+    profileId,
+    digest: digest(token),
+  }));
+  const hasTokens = masterDigest !== null || profileDigests.length > 0;
+
+  return {
+    resolve(authorization: string | undefined, queryToken?: string): Identity | null {
+      if (!hasTokens) return { kind: "master" };
+      const presented = bearerToken(authorization) ?? queryToken;
+      if (presented === undefined) return null;
+      const presentedDigest = digest(presented);
+      let matched: Identity | null = null;
+      if (masterDigest !== null && timingSafeEqual(presentedDigest, masterDigest)) {
+        matched = { kind: "master" };
+      }
+      for (const entry of profileDigests) {
+        if (timingSafeEqual(presentedDigest, entry.digest)) {
+          matched = { kind: "profile", profileId: entry.profileId };
+        }
+      }
+      return matched;
+    },
+  };
 }
 
-/** Authorization: Bearer 或 ?token= 任一匹配即通过；expected 未配置 = 不鉴权 */
-export function isRequestAuthorized(
-  expected: string | undefined,
-  authorization: string | undefined,
-  queryToken?: string | undefined,
-): boolean {
-  if (expected === undefined) return true;
-  return matches(expected, bearerToken(authorization)) || matches(expected, queryToken);
+/**
+ * 一次性身份解析便捷函数（主要用于单测/无状态调用方）。
+ * 热路径（HTTP 服务）请优先复用 `createIdentityResolver`。
+ */
+export function resolveIdentity(input: IdentityInput): Identity | null {
+  return createIdentityResolver(input.masterToken, input.profileTokens).resolve(
+    input.authorization,
+    input.queryToken,
+  );
 }

@@ -108,8 +108,8 @@ read_when:
   - `ledger_id` 可省略：有默认账本或只有一个账本时直接记。报错列出候选时，问用户记哪本，或用 `expense {action:"set_default_ledger", ledger_id}` 设默认。
   - 没说分类时，可以拿回执里的「常用分类」问一句，但不要替用户填。
 - 「这个月花了多少」→ `expense {action:"summary"}`，默认整个自然月。「上个月」传 `month:"YYYY-MM"`，「这周」传 `from`/`to`。
-- 「看看明细」→ `expense {action:"list"}`。默认 20 条，`匹配总数` 才是全量。
-- 「记错了，改成 40」→ `update {id, amount:40}`；「删掉那笔」→ `delete {id}`。删除不可恢复，动手前告诉用户。
+- 「看看明细」→ `expense {action:"list"}`（可按 `category` / `keyword` / `month` / `from` / `to` / `by` 过滤）。默认 20 条，`匹配总数` 才是全量。
+- 「记错了，改成 40 / 换到家庭账本」→ `update {id, amount:40}` 或 `update {id, ledger_id}`；「删掉那笔」→ `delete {id}`。删除不可恢复，动手前告诉用户。
 - 「导出」→ `export {month}`。CSV 不要贴进聊天，只说文件名和行数。
 - 账本分家庭（共享）和个人（`ledger {action:"create", name, personal:true}`）。
 - 预算：`ledger {action:"budget", amount}` 设置，不传 `amount` 是查看。预算只做对照，不会推送提醒。

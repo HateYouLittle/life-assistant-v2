@@ -329,14 +329,11 @@ function testAction(_args: Record<string, unknown>, ctx: ToolContext): ToolResul
   // 就是「每次都真的发一次」，否则用户会以为通道坏了。
   const dedupeKey = `test:${Date.now()}-${randomUUID().slice(0, 8)}`;
   const blocks: NotifyBlock = {
-    table: {
-      columns: ["项目", "内容"],
-      rows: [
-        ["Profile", profileId],
-        ["时间", localTimeText(nowIso())],
-      ],
-    },
-    notes: ["这是一条通道测试通知；收到即表示推送路由可用。"],
+    notes: [
+      `Profile：${profileId}`,
+      `时间：${localTimeText(nowIso())}`,
+      "这是一条通道测试通知；收到即表示推送路由可用。",
+    ],
   };
   // 直接用 core 的同步 publishProfile：与 ctx.services.publishProfile 是同一个实现
   // （createServices 只是把它包成 async），但同步返回让 test 与其它 action 一样
@@ -364,7 +361,7 @@ function testAction(_args: Record<string, unknown>, ctx: ToolContext): ToolResul
     说明:
       delivery === undefined
         ? "仅入库，未建立投递：没有启用中的推送路由，或该类型已关闭主动推送；可用 notify.pull 取回"
-        : "已建立投递（结果见状态页，或稍后用 notify.pull 确认）",
+        : "已建立投递（稍后可用 notify.history 或 notify.pull 确认）",
   });
 }
 

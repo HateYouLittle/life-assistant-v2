@@ -81,7 +81,7 @@ function occurrenceKeys(env: TestEnv, id: string): string[] {
 
 /** 普通提醒行的 key（排除 :resend / #esc:N 派生行） */
 function normalKeys(env: TestEnv, id: string): string[] {
-  return occurrenceKeys(env, id).filter((key) => /#\d+$/.test(key));
+  return occurrenceKeys(env, id).filter((key) => /#-?\d+$/.test(key));
 }
 
 function occurrenceStatus(env: TestEnv, id: string, key: string): string | undefined {
@@ -347,10 +347,10 @@ describe("schedule complete：循环日程必须显式指定单次或结束系�
       // 生日默认按年循环（工具层 add 的 kind!=='todo' 缺省 recurrence=yearly）
       const id = addOnce(env, { title: "妈妈生日", kind: "birthday", date: D });
       const yearKeys = normalKeys(env, id);
-      // 生日默认三档提醒（提前 7 天 / 前 1 天 / 当天）：同一事件 #0..#2 三行
+      // 生日默认三档提醒（提前 7 天 / 前 1 天 / 当天）：同一事件按偏移值 #-10080/#-1440/#0 三行
       assert.deepEqual(
         yearKeys,
-        [`${D}T18:00#0`, `${D}T18:00#1`, `${D}T18:00#2`],
+        [`${D}T18:00#-10080`, `${D}T18:00#-1440`, `${D}T18:00#0`],
         "生日应物化本年度那一次（默认三档提醒）",
       );
       const result = tool(env, { action: "complete", id, all: true }) as {
@@ -678,11 +678,11 @@ describe("schedule skip：跳过单次发生，系列继续", () => {
     const env = makeTestEnv();
     try {
       const id = addOnce(env, { time: "18:00", remind_offsets: [-30, 0] });
+      assert.equal(occurrenceStatus(env, id, `${D}T18:00#-30`), "pending");
       assert.equal(occurrenceStatus(env, id, `${D}T18:00#0`), "pending");
-      assert.equal(occurrenceStatus(env, id, `${D}T18:00#1`), "pending");
-      tool(env, { action: "skip", id, occurrence_key: `${D}T18:00#0` });
+      tool(env, { action: "skip", id, occurrence_key: `${D}T18:00#-30` });
+      assert.equal(occurrenceStatus(env, id, `${D}T18:00#-30`), "cancelled");
       assert.equal(occurrenceStatus(env, id, `${D}T18:00#0`), "cancelled");
-      assert.equal(occurrenceStatus(env, id, `${D}T18:00#1`), "cancelled");
       await fireDue(env.db, envServices(env), T(`${D}T17:30:05+08:00`));
       await fireDue(env.db, envServices(env), T(`${D}T18:00:05+08:00`));
       assert.equal(reminders(env).length, 0);
@@ -782,7 +782,7 @@ describe("schedule upcoming：同一事件只出现一条（B7）", () => {
       assert.equal(mine.length, 1, "同一事件的两个提醒偏移只能出现一条");
       assert.equal(
         mine[0]?.occurrence_key,
-        "2026-10-21T09:00#0",
+        "2026-10-21T09:00#-60",
         "优先普通提醒行（最早那次的偏移）",
       );
 

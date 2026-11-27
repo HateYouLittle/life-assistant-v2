@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { bearerToken, isRequestAuthorized } from "../src/core/auth.js";
+import { bearerToken, createIdentityResolver, resolveIdentity } from "../src/core/auth.js";
 import {
   getSchemaVersion,
   openDatabase,
@@ -863,23 +863,25 @@ describe("鉴权", () => {
   const TOKEN = "s".repeat(32);
 
   it("Bearer 与 ?token= 均可通过，错误凭据一律拒绝", () => {
-    assert.equal(isRequestAuthorized(TOKEN, `Bearer ${TOKEN}`), true);
-    assert.equal(isRequestAuthorized(TOKEN, undefined, TOKEN), true);
-    assert.equal(isRequestAuthorized(TOKEN, `Bearer wrong`), false);
-    assert.equal(isRequestAuthorized(TOKEN, undefined), false);
-    assert.equal(isRequestAuthorized(TOKEN, `Bearer ${TOKEN}x`), false);
+    const resolver = createIdentityResolver(TOKEN);
+    assert.deepEqual(resolver.resolve(`Bearer ${TOKEN}`), { kind: "master" });
+    assert.deepEqual(resolver.resolve(undefined, TOKEN), { kind: "master" });
+    assert.equal(resolver.resolve("Bearer wrong"), null);
+    assert.equal(resolver.resolve(undefined), null);
+    assert.equal(resolver.resolve(`Bearer ${TOKEN}x`), null);
   });
 
   it("长度不同的凭据不会抛错（先哈希再定长比较）", () => {
-    // 直接 timingSafeEqual 要求等长，长度不等必须先返回 false 而不是抛异常
-    assert.equal(isRequestAuthorized(TOKEN, "Bearer short"), false);
-    assert.equal(isRequestAuthorized(TOKEN, `Bearer ${"s".repeat(1000)}`), false);
-    assert.equal(isRequestAuthorized(TOKEN, undefined, ""), false);
+    // 直接 timingSafeEqual 要求等长，长度不等必须先返回 null 而不是抛异常
+    const resolver = createIdentityResolver(TOKEN);
+    assert.equal(resolver.resolve("Bearer short"), null);
+    assert.equal(resolver.resolve(`Bearer ${"s".repeat(1000)}`), null);
+    assert.equal(resolver.resolve(undefined, ""), null);
   });
 
-  it("未配置 token 时不鉴权", () => {
-    assert.equal(isRequestAuthorized(undefined, undefined), true);
-    assert.equal(isRequestAuthorized(undefined, "Bearer anything"), true);
+  it("未配置 token 时默认返回 master", () => {
+    assert.deepEqual(resolveIdentity({}), { kind: "master" });
+    assert.deepEqual(resolveIdentity({ authorization: "Bearer anything" }), { kind: "master" });
   });
 
   it("bearerToken 只接受 Bearer 前缀", () => {
@@ -887,6 +889,35 @@ describe("鉴权", () => {
     assert.equal(bearerToken(`bearer ${TOKEN}`), undefined);
     assert.equal(bearerToken("Basic abc"), undefined);
     assert.equal(bearerToken("Bearer   "), undefined);
+  });
+});
+
+describe("高版本库拒绝前不产生 WAL 写副作用（P2）", () => {
+  it("非 WAL 模式的高版本库被 openDatabase 拒绝后仍保持原 journal_mode", () => {
+    const env = makeTestEnv();
+    try {
+      const futurePath = join(env.dir, "future.db");
+      const raw = new DatabaseSync(futurePath);
+      raw.exec("PRAGMA journal_mode = DELETE");
+      raw.exec("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT");
+      raw
+        .prepare("INSERT INTO meta (key, value) VALUES ('schema_version', ?)")
+        .run(String(SCHEMA_VERSION + 5));
+      raw.close();
+
+      assert.throws(() => openDatabase(futurePath), /高于当前程序支持/);
+
+      const check = new DatabaseSync(futurePath, { readOnly: true });
+      try {
+        const mode = (check.prepare("PRAGMA journal_mode").get() as { journal_mode: string })
+          .journal_mode;
+        assert.equal(mode.toLowerCase(), "delete", "拒绝高版本库前不得切 WAL 改动文件");
+      } finally {
+        check.close();
+      }
+    } finally {
+      cleanupTestEnv(env);
+    }
   });
 });
 

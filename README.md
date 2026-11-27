@@ -61,7 +61,7 @@ npm run build
 | `PROFILE_ROUTE_SECRETS_JSON` | 主动推送需要 | `'{"default":"<openssl rand -hex 32>"}'`（整段用单引号包裹；每个 secret **至少 32 字符**）。`webhook` 通道必填（`log` 通道不需要） |
 | `DAILY_BRIEF_CRON` | | 每日简报时间，默认 `'0 7 * * *'`（含空格需单引号，Asia/Shanghai） |
 | `EVENING_BRIEF_CRON` | | 晚报时间，默认 `'0 21 * * *'`；内容为明日天气 / 明日日程 / 明天补班或放假 / 今日记账一句话（不再列逾期未完成） |
-| `LOG_DIR` | | daemon 日志目录（launchd 重定向目标），默认 `~/Library/Logs/life-assistant`；维护 job 每日 04:55 copytruncate 轮转 |
+| `LOG_DIR` | | daemon 日志目录（launchd/文件重定向目标），macOS 默认 `~/Library/Logs/life-assistant`，Linux 默认 `$XDG_STATE_HOME/life-assistant/logs` 或 `~/.local/state/life-assistant/logs`；维护 job 每日 04:55 copytruncate 轮转 |
 | `LOG_MAX_MB` | | 单个日志超过该大小才轮转，默认 `20`（1..1024） |
 | `LOG_KEEP` | | 轮转产物保留份数，默认 `7`（1..100） |
 | `ALERT_WATCH_CRON` | | 气象预警巡检时间，默认 `'*/20 * * * *'` |
@@ -244,8 +244,8 @@ systemctl start life-assistant
 | stdio 壳报 `daemon 不可达` | daemon 没起或 `MCP_DAEMON_URL` 指错；壳只连 daemon、不自己开库。`HOST` 绑了局域网 IP 时，壳的默认地址会跟着变成该 IP（`MCP_DAEMON_URL` 显式写死回环反而会连不上） |
 | MCP 直连报 `Session not found` | daemon 重启过：重新 `initialize`（stdio 壳会自动做） |
 | 收不到主动推送 | 依次查：`notify {action:"quiet_hours"}`（静默时段）→ `notify {action:"route"}`（路由与 `secretConfigured`）→ `notify {action:"history", unread:true}`（哪条没发、投递错误是什么）→ `notify {action:"retry", notification_id}` 重试 |
-| 日志太大 / 时间对不上 | 日志目录由 `LOG_DIR` 指定（默认 `~/Library/Logs/life-assistant`），job `maintenance.log_rotate` 每日 04:55 按 `LOG_MAX_MB`/`LOG_KEEP` 轮转；时间戳是本地 `+08:00`（不是 UTC `Z`） |
-| 天气工具报 `UNAUTHORIZED` / `NO CREDIT` | JWT 私钥或 API KEY 问题：换 JWT 前请确认私钥是 Ed25519 PKCS8、路径为绝对路径（首次请求才校验） |
+| 日志太大 / 时间对不上 | 日志目录由 `LOG_DIR` 指定（macOS 默认 `~/Library/Logs/life-assistant`，Linux 默认 `~/.local/state/life-assistant/logs`），job `maintenance.log_rotate` 每日 04:55 按 `LOG_MAX_MB`/`LOG_KEEP` 轮转；时间戳是本地 `+08:00`（不是 UTC `Z`） |
+| 天气工具报 `UNAUTHORIZED` / `NO CREDIT` | JWT 私钥或 API KEY 问题：JWT 私钥须为 Ed25519 PKCS8 且启动即校验文件可读性与格式；401/403 需核对 kid / 项目 ID / 开发者 ID 是否与控制台上传的公钥一致 |
 | 节假日数据未就绪 | 抓取失败（无外网/CDN 不可达/数据校验不通过），期间 `workday/holiday` 过滤的日程会暂停而不是猜；用 `doctor --network` 或日志核查 |
 | 通知没收到 | 先 `notify.pull`（只返回未读：静默时段/投递失败/无路由的通知可拉到；已成功投递的通知会被标记已读，pull 不再返回） |
 | 没有生成新备份 | daemon 没在运行（内置 job 不会执行）/ 未到 `BACKUP_CRON` / `DATA_DIR` 不可写；日志搜「每日备份」。手工补一份：`npm run db:backup` |

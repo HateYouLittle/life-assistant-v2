@@ -196,15 +196,23 @@ describe("bookkeeping 编辑：expense action=update", () => {
     }
   });
 
-  it("不可见账本按「账本不存在」拒绝；传 ledger_id 明确报不支持换账本", () => {
+  it("不可见账本按「账本不存在」拒绝；传 ledger_id 支持迁移到可见活跃账本并按目标字典归一分类", () => {
     const env = makeTestEnv();
     const owner = tools(env);
     const other = tools(env, "partner");
     try {
       const personal = createLedgerId(owner, "私房钱", true);
+      const family = createLedgerId(owner, "家庭账本");
+      const archived = createLedgerId(owner, "旧账本");
+      owner.ledger({ action: "archive", id: archived });
+      // 在家庭共享字典里登记别名「吃饭 → 餐饮」
+      owner.expense({ action: "category_alias", category: "餐饮", alias: "吃饭" });
+
       const added = JSON.parse(
-        text(owner.expense({ action: "add", ledger_id: personal, amount: 30 })),
-      ) as { 已记账: { id: string } };
+        text(owner.expense({ action: "add", ledger_id: personal, amount: 30, category: "吃饭" })),
+      ) as { 已记账: { id: string; 分类: string } };
+      // 个人账本没配别名，原样存「吃饭」
+      assert.equal(added.已记账.分类, "吃饭");
 
       const stolen = other.expense({
         action: "update",
@@ -220,28 +228,87 @@ describe("bookkeeping 编辑：expense action=update", () => {
       assert.equal(mine.isError, undefined, text(mine));
       assert.equal(getExpense(env.db, added.已记账.id)?.amount_cents, 4500);
 
-      const moveLedger = owner.expense({
+      // 迁至已归档账本或他人个人账本被拒绝
+      const toArchived = owner.expense({
         action: "update",
         id: added.已记账.id,
-        ledger_id: createLedgerId(owner, "另一个账本"),
-        amount: 1,
+        ledger_id: archived,
       });
-      assert.equal(moveLedger.isError, true);
-      assert.match(text(moveLedger), /不支持更换账本/);
-      assert.equal(getExpense(env.db, added.已记账.id)?.ledger_id, personal);
+      assert.equal(toArchived.isError, true);
+      assert.match(text(toArchived), /已归档/);
+
+      const partnerPersonal = createLedgerId(other, "对方私房钱", true);
+      const toInvisible = owner.expense({
+        action: "update",
+        id: added.已记账.id,
+        ledger_id: partnerPersonal,
+      });
+      assert.equal(toInvisible.isError, true);
+      assert.match(text(toInvisible), /账本不存在/);
+
+      // 迁至家庭账本成功，且「吃饭」按家庭共享字典归一成「餐饮」
+      const moved = owner.expense({
+        action: "update",
+        id: added.已记账.id,
+        ledger_id: family,
+      });
+      assert.equal(moved.isError, undefined, text(moved));
+      const movedPayload = JSON.parse(text(moved)) as {
+        已更新: { 账本: string; 分类: string };
+      };
+      assert.equal(movedPayload.已更新.账本, "家庭账本");
+      assert.equal(movedPayload.已更新.分类, "餐饮");
+      assert.equal(getExpense(env.db, added.已记账.id)?.ledger_id, family);
 
       // 家庭账本对任何 Profile 可见，partner 也能编辑
-      const family = createLedgerId(owner, "家庭账本");
-      const familyEntry = JSON.parse(
-        text(other.expense({ action: "add", ledger_id: family, amount: 5 })),
-      ) as { 已记账: { id: string } };
       const edited = other.expense({
         action: "update",
-        id: familyEntry.已记账.id,
+        id: added.已记账.id,
         note: "对方改的备注",
       });
       assert.equal(edited.isError, undefined, text(edited));
-      assert.equal(getExpense(env.db, familyEntry.已记账.id)?.note, "对方改的备注");
+      assert.equal(getExpense(env.db, added.已记账.id)?.note, "对方改的备注");
+    } finally {
+      cleanupTestEnv(env);
+    }
+  });
+
+  it("expense list 支持按 category（含别名解析）和 keyword（备注/分类不区分大小写）过滤", () => {
+    const env = makeTestEnv();
+    const t = tools(env);
+    try {
+      const ledgerId = createLedgerId(t, "日用");
+      t.expense({ action: "category_alias", category: "餐饮", alias: "吃饭" });
+      t.expense({
+        action: "add",
+        ledger_id: ledgerId,
+        amount: 30,
+        category: "餐饮",
+        note: "Starbucks 拿铁",
+      });
+      t.expense({ action: "add", ledger_id: ledgerId, amount: 15, category: "交通", note: "地铁" });
+      t.expense({ action: "add", ledger_id: ledgerId, amount: 50, category: "餐饮", note: "火锅" });
+
+      // 按别名查 category 能命中标准名「餐饮」
+      const byCat = JSON.parse(
+        text(t.expense({ action: "list", ledger_id: ledgerId, category: "吃饭" })),
+      ) as { 账目: { 分类: string; 备注: string }[]; 匹配总数: number };
+      assert.equal(byCat.匹配总数, 2);
+      assert.ok(byCat.账目.every((r) => r.分类 === "餐饮"));
+
+      // 按 keyword 不区分大小写查备注
+      const byKw = JSON.parse(
+        text(t.expense({ action: "list", ledger_id: ledgerId, keyword: "starbucks" })),
+      ) as { 账目: { 备注: string }[]; 匹配总数: number };
+      assert.equal(byKw.匹配总数, 1);
+      assert.equal(byKw.账目[0]?.备注, "Starbucks 拿铁");
+
+      // category + keyword 组合过滤
+      const combined = JSON.parse(
+        text(t.expense({ action: "list", ledger_id: ledgerId, category: "餐饮", keyword: "火锅" })),
+      ) as { 账目: { 备注: string }[]; 匹配总数: number };
+      assert.equal(combined.匹配总数, 1);
+      assert.equal(combined.账目[0]?.备注, "火锅");
     } finally {
       cleanupTestEnv(env);
     }

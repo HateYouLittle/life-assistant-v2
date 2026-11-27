@@ -64,7 +64,9 @@ export const KIND_LABEL: Record<ScheduleKind, string> = {
 
 /** 强提醒（到点重发一次）行的 occurrence_key 后缀 */
 export const RESEND_SUFFIX = ":resend";
-/** 逾期升级行的 occurrence_key 后缀：`<eventKey>#esc:<N>`（N 从 1 起，第 0 步是截止时刻的 #0） */
+/** 一次性待办次日跟进询问落库的派生 key 后缀，既防重又让 complete {recent:true} 可直接命中 */
+export const ONCE_FOLLOWUP_SUFFIX = ":followup";
+/** 逾期升级行的 occurrence_key 后缀：`<eventKey>#esc:<N>`（N 从 1 起，第 0 步是截止时刻） */
 export const ESCALATION_SUFFIX = "#esc:";
 export const MAX_ESCALATION_STEPS = 5;
 export const MAX_ESCALATION_MINUTES = 43200;
@@ -172,8 +174,8 @@ export function escalationStepOf(occurrenceKey: string): number | null {
 
 /**
  * 反解任意提醒行 key 所属的「事件前缀」`<本地日期>T<时刻>`：
- * 依次剥掉派生后缀（`#esc:N` / `:resend`）与偏移序号（`#N`）。
- * 这样 `…T09:00#0`、`…T09:00#1`、`…T09:00#0#esc:1`、`…T09:00#1:resend`
+ * 依次剥掉派生后缀（`#esc:N` / `:resend` / `:followup`）与提醒偏移（`#<分钟>`，兼容旧 `#<序号>`）。
+ * 这样 `…T09:00#-30`、`…T09:00#0`、`…T09:00#0#esc:1`、`…T09:00#0:resend`
  * 都归到同一个事件。形态不符（脏 key）返回 null，由调用方退化处理。
  */
 export function eventPrefixOf(occurrenceKey: string): string | null {
@@ -182,8 +184,10 @@ export function eventPrefixOf(occurrenceKey: string): string | null {
     key = key.slice(0, key.lastIndexOf(ESCALATION_SUFFIX));
   } else if (key.endsWith(RESEND_SUFFIX)) {
     key = key.slice(0, -RESEND_SUFFIX.length);
+  } else if (key.endsWith(ONCE_FOLLOWUP_SUFFIX)) {
+    key = key.slice(0, -ONCE_FOLLOWUP_SUFFIX.length);
   }
-  const matched = /^(.*)#\d+$/.exec(key);
+  const matched = /^(.*)#-?\d+$/.exec(key);
   return matched === null ? null : (matched[1] as string);
 }
 

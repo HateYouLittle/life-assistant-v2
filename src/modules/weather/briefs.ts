@@ -4,7 +4,7 @@ import type { ResolvedConfig } from "../../config.js";
 import { dayType, holidayDayName, holidayPeriods, nextHolidayPeriod } from "../../core/holiday.js";
 import { logger } from "../../core/logger.js";
 import { publishProfile } from "../../core/notify.js";
-import type { LocationInfo, WeatherAlert } from "../../core/qweather.js";
+import type { LocationInfo, QweatherAuth, WeatherAlert } from "../../core/qweather.js";
 import { airQuality, alerts, currentWeather, forecast } from "../../core/qweather.js";
 import { errorMessage, type NotifyBlock, runtime } from "../../core/registry.js";
 import { listProfiles } from "../../core/settings.js";
@@ -188,7 +188,7 @@ type Runtime = ReturnType<typeof runtime>;
 interface ProfilePlaceContext {
   rt: Runtime;
   host: string;
-  key: string;
+  auth: QweatherAuth;
   profileId: string;
   cityCache: Map<string, LocationInfo>;
 }
@@ -203,7 +203,7 @@ async function forEachProfile<P>(opts: {
     ctx: {
       rt: Runtime;
       host: string | undefined;
-      key: string | undefined;
+      auth: QweatherAuth | undefined;
       profileId: string;
       cityCache: Map<string, LocationInfo>;
     },
@@ -214,11 +214,11 @@ async function forEachProfile<P>(opts: {
   const prepared = opts.prepare === undefined ? (undefined as P) : opts.prepare(rt);
   if (prepared === null) return;
   const host = rt.config.qweatherHost;
-  const key = rt.config.qweatherKey;
+  const auth = rt.config.qweatherAuth;
   const cityCache = new Map<string, LocationInfo>();
   for (const profileId of listProfiles(rt.db)) {
     try {
-      await opts.run({ rt, host, key, profileId, cityCache }, prepared);
+      await opts.run({ rt, host, auth, profileId, cityCache }, prepared);
     } catch (e) {
       opts.failLog(profileId, e);
     }
@@ -237,18 +237,18 @@ async function forEachProfilePlace<P>(opts: {
   run: (ctx: ProfilePlaceContext, prepared: P) => Promise<void>;
 }): Promise<void> {
   const rt = runtime();
-  if (rt.config.qweatherHost === undefined || rt.config.qweatherKey === undefined) {
+  if (rt.config.qweatherHost === undefined || rt.config.qweatherAuth === undefined) {
     logger.warn(opts.skipLog);
     return;
   }
   const host = rt.config.qweatherHost;
-  const key = rt.config.qweatherKey;
+  const auth = rt.config.qweatherAuth;
   const prepared = opts.prepare === undefined ? (undefined as P) : opts.prepare(rt);
   if (prepared === null) return;
   const cityCache = new Map<string, LocationInfo>();
   for (const profileId of listProfiles(rt.db)) {
     try {
-      await opts.run({ rt, host, key, profileId, cityCache }, prepared);
+      await opts.run({ rt, host, auth, profileId, cityCache }, prepared);
     } catch (e) {
       opts.failLog(profileId, e);
     }
@@ -271,7 +271,7 @@ export async function runDailyBrief(at?: DateTime): Promise<void> {
     // 预警缓存与巡检间隔对齐（P1-9）：早报与巡检共用同一缓存键，若这里按固定 10 分钟
     // 写缓存，会让随后那一轮巡检重新出网；用同一个 TTL 口径让两次自动查询共享结果。
     prepare: (rt) => {
-      if (rt.config.qweatherHost === undefined || rt.config.qweatherKey === undefined) {
+      if (rt.config.qweatherHost === undefined || rt.config.qweatherAuth === undefined) {
         logger.warn("每日简报：未配置 QWeather，将省略天气行");
       }
       const calendarToday = (at ?? now()).setZone(TZ).toISODate() ?? todayIso();
@@ -291,12 +291,12 @@ export async function runDailyBrief(at?: DateTime): Promise<void> {
     // 也保留，供 notify.pull 兜底」，只发给有路由的 Profile 会让纯 pull 型 Profile
     // 永远收不到简报。
     run: async (
-      { rt, host, key, profileId, cityCache },
+      { rt, host, auth, profileId, cityCache },
       { calendarToday, tomorrow, periods, alertTtlMs },
     ) => {
       const notes: string[] = [];
       let cityKey = rt.config.defaultCity;
-      if (host !== undefined && key !== undefined) {
+      if (host !== undefined && auth !== undefined) {
         try {
           // 与工具查询同一解析口径：窗口内出行计划 > 已保存位置 > DEFAULT_CITY。
           // saved location 直接复用（含显式选定时的 lat/lon/cityId）：按城市名重新 Geo 查询
@@ -304,7 +304,7 @@ export async function runDailyBrief(at?: DateTime): Promise<void> {
           const place = await resolveProfilePlace(
             rt.db,
             host,
-            key,
+            auth,
             rt.config.defaultCity,
             profileId,
             cityCache,
@@ -313,10 +313,10 @@ export async function runDailyBrief(at?: DateTime): Promise<void> {
           const loc = place.loc;
           cityKey = loc.city;
           const [cur, fc, air, alertList] = await Promise.all([
-            currentWeather(rt.db, host, key, loc).catch(() => null),
-            forecast(rt.db, host, key, loc, 7).catch(() => null),
-            airQuality(rt.db, host, key, loc).catch(() => null),
-            alerts(rt.db, host, key, loc, alertTtlMs).catch(() => null),
+            currentWeather(rt.db, host, auth, loc).catch(() => null),
+            forecast(rt.db, host, auth, loc, 7).catch(() => null),
+            airQuality(rt.db, host, auth, loc).catch(() => null),
+            alerts(rt.db, host, auth, loc, alertTtlMs).catch(() => null),
           ]);
           if (cur === null && fc === null) {
             logger.warn(`每日简报：${profileId}(${loc.city}) 天气与预报均失败，省略天气行`);
@@ -361,7 +361,7 @@ export async function runDailyBrief(at?: DateTime): Promise<void> {
         return;
       }
 
-      await publishProfile(rt.db, rt.config, profileId, {
+      publishProfile(rt.db, rt.config, profileId, {
         kind: "weather.brief",
         title: "☀️ 早安",
         blocks: { notes },
@@ -491,18 +491,18 @@ export async function runAlertWatch(): Promise<void> {
       nowMs: Date.now(),
       alertTtlMs: alertCacheTtlMs(rt.config),
     }),
-    run: async ({ rt, host, key, profileId, cityCache }, { minRank, nowMs, alertTtlMs }) => {
+    run: async ({ rt, host, auth, profileId, cityCache }, { minRank, nowMs, alertTtlMs }) => {
       // 与每日简报同口径：窗口内出行计划 > 已保存位置 > DEFAULT_CITY。
       const place = await resolveProfilePlace(
         rt.db,
         host,
-        key,
+        auth,
         rt.config.defaultCity,
         profileId,
         cityCache,
       );
       const loc = place.loc;
-      const list = await alerts(rt.db, host, key, loc, alertTtlMs);
+      const list = await alerts(rt.db, host, auth, loc, alertTtlMs);
       const notified = notifiedAlertRanks(rt.db, profileId);
       for (const alert of list) {
         try {
@@ -514,7 +514,7 @@ export async function runAlertWatch(): Promise<void> {
           // 级别降级不再重推：去重键含级别，不比较历史的话 orange→yellow 也会再推一次，
           // 与 README/SKILL「只有级别升级才再推」的口径不符（同级别仍由去重键兜底）。
           if (previousRank !== undefined && previousRank > currentRank) continue;
-          await publishProfile(rt.db, rt.config, profileId, {
+          publishProfile(rt.db, rt.config, profileId, {
             kind: "weather.alert",
             title: alertTitle(alert),
             blocks: alertBlocks(alert, place.travel),
@@ -543,7 +543,7 @@ export async function runAlertWatch(): Promise<void> {
 async function eveningBriefBlocks(
   db: DatabaseSync,
   host: string | undefined,
-  key: string | undefined,
+  auth: QweatherAuth | undefined,
   defaultCity: string,
   profileId: string,
   today: string,
@@ -552,7 +552,7 @@ async function eveningBriefBlocks(
   periods?: ReturnType<typeof holidayPeriods>,
 ): Promise<NotifyBlock> {
   const notes: string[] = [];
-  if (host !== undefined && key !== undefined) {
+  if (host !== undefined && auth !== undefined) {
     try {
       // 与早报同一解析口径：窗口内出行计划 > 已保存位置 > DEFAULT_CITY。
       // 晚报播报的是「明天」的天气，因此出行计划是否生效按 tomorrow 判定：
@@ -560,13 +560,13 @@ async function eveningBriefBlocks(
       const place = await resolveProfilePlace(
         db,
         host,
-        key,
+        auth,
         defaultCity,
         profileId,
         cityCache,
         tomorrow,
       );
-      const list = await forecast(db, host, key, place.loc, 7);
+      const list = await forecast(db, host, auth, place.loc, 7);
       // 「第 2 天」按日期匹配而不是按下标取：上游跨零点/少返回一天时下标会错位；
       // 匹配不到再退回下标 1（QWeather 首行固定是今天）。
       const day = list.find((candidate) => candidate.date === tomorrow) ?? list[1];
@@ -635,7 +635,7 @@ export async function runEveningBrief(at?: DateTime): Promise<void> {
   await forEachProfile({
     failLog: (profileId, e) => logger.error(`晚报失败 ${profileId}: ${errorMessage(e)}`),
     prepare: (rt) => {
-      if (rt.config.qweatherHost === undefined || rt.config.qweatherKey === undefined) {
+      if (rt.config.qweatherHost === undefined || rt.config.qweatherAuth === undefined) {
         logger.warn("晚报：未配置 QWeather，将省略天气行");
       }
       const today = (at ?? now()).setZone(TZ).toISODate() ?? todayIso();
@@ -652,13 +652,13 @@ export async function runEveningBrief(at?: DateTime): Promise<void> {
       };
     },
     run: async (
-      { rt, host, key, profileId, cityCache },
+      { rt, host, auth, profileId, cityCache },
       { today, tomorrow, periods, expiresAt },
     ) => {
       const blocks = await eveningBriefBlocks(
         rt.db,
         host,
-        key,
+        auth,
         rt.config.defaultCity,
         profileId,
         today,
@@ -670,7 +670,7 @@ export async function runEveningBrief(at?: DateTime): Promise<void> {
         logger.warn(`晚报跳过 ${profileId}：所有内容均为空`);
         return;
       }
-      await publishProfile(rt.db, rt.config, profileId, {
+      publishProfile(rt.db, rt.config, profileId, {
         kind: "weather.evening",
         title: "🌙 明天",
         blocks,

@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { loadConfig } from "./config.js";
+import { envWithDataDir, parseCliFlags } from "./core/cli.js";
 import { openDatabase } from "./core/database.js";
 import { countPrunableJobRuns, JOB_RUN_KEEP_DAYS } from "./core/jobs.js";
 import {
@@ -20,7 +21,8 @@ import { OCCURRENCE_CLEANUP_DAYS, previewOccurrenceCleanup } from "./modules/sch
  */
 
 function main(): void {
-  const config = loadConfig(process.env);
+  const parsed = parseCliFlags(process.argv.slice(2), { values: ["data-dir"] });
+  const config = loadConfig(envWithDataDir(process.env, parsed.values["data-dir"]));
   // 与 backup 同理：sqlite 会顺手建出空库，「预演成功、0 行」会掩盖 DATA_DIR 指错。
   // 校验必须放在安全基线之前：DATA_DIR 写错时不能先 chmod 那个无关目录（Round2 R2-2）。
   if (!existsSync(config.dbPath)) {

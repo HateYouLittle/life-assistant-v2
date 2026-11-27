@@ -224,28 +224,15 @@ const JWT_AUTH_HINT =
 const KEY_AUTH_HINT =
   "API KEY 认证失败：核对 QWEATHER_KEY 是否有效、是否与 QWEATHER_API_HOST 属于同一项目";
 
-/**
- * 当前认证方式。生产环境由 config 在启动时注入一次；模块内所有 QWeather 请求共用。
- * 之所以放在模块级而非逐调用传参：调用方（weather 模块）按旧签名只传 host+key，
- * 无法在不改动其契约的前提下携带 JWT 签名器。
- */
-let activeAuth: QweatherAuth | null = null;
-
-/** 注入当前认证方式（config 启动时调用；传 null 表示未配置 QWeather）。 */
-export function setQweatherAuth(auth: QweatherAuth | null): void {
-  activeAuth = auth;
-}
-
 /** 仅供测试：注入假 sleep/随机数并重置进程内状态。 */
 export function setQweatherDepsForTests(overrides: Partial<QweatherDeps> | null): void {
   deps = overrides === null ? defaultDeps : { ...defaultDeps, ...overrides };
 }
 
-/** 仅供测试：重置退避计数、Geo memo 与认证方式，避免用例之间相互影响。 */
+/** 仅供测试：重置退避计数与 Geo memo，避免用例之间相互影响。 */
 export function resetQweatherStateForTests(): void {
   deps = defaultDeps;
   backoffExponent = 0;
-  activeAuth = null;
   geoMemo.clear();
   inflightByKey.clear();
 }
@@ -323,12 +310,12 @@ interface QwRequest {
 }
 
 /**
- * 认证方式的判定顺序：显式注入的 activeAuth（生产由 config 启动时设置）优先；
- * 否则退回调用方传入的 API KEY（测试直连场景）。两者都没有则明确报错，绝不发匿名请求。
+ * 归一化调用方传入的认证凭据：支持显式 QweatherAuth 对象（JWT / API KEY），
+ * 也兼容直接传非空 API KEY 字符串（测试直连场景）。空串明确报错，绝不发匿名请求。
  */
-function resolveAuth(key: string): QweatherAuth {
-  if (activeAuth !== null) return activeAuth;
-  if (key !== "") return { mode: "key", apiKey: key };
+function resolveAuth(auth: QweatherAuth | string): QweatherAuth {
+  if (typeof auth !== "string") return auth;
+  if (auth !== "") return { mode: "key", apiKey: auth };
   throw new Error("QWeather 未配置认证凭据（QWEATHER_KEY 或 QWEATHER_JWT_*）");
 }
 
@@ -523,7 +510,7 @@ function geoMemoSet(city: string, value: LocationInfo, nowMs: number): void {
 export async function geoLookup(
   db: DatabaseSync,
   host: string,
-  key: string,
+  auth: QweatherAuth | string,
   city: string,
 ): Promise<LocationInfo> {
   const trimmed = city.trim();
@@ -532,10 +519,10 @@ export async function geoLookup(
   const nowMs = Date.now();
   const memo = geoMemoGet(trimmed, nowMs);
   if (memo !== undefined) return memo;
-  const auth = resolveAuth(key);
+  const resolvedAuth = resolveAuth(auth);
   const body = (await requestQw(
-    () => buildRequest(host, "/geo/v2/city/lookup", { location: trimmed }, auth),
-    auth,
+    () => buildRequest(host, "/geo/v2/city/lookup", { location: trimmed }, resolvedAuth),
+    resolvedAuth,
     "GeoAPI",
   )) as { code?: unknown; location?: Array<{ id: string; lat: string; lon: string }> };
   const hit = body.location?.[0];
@@ -637,16 +624,16 @@ function localDateOf(value: unknown): string {
 export async function currentWeather(
   db: DatabaseSync,
   host: string,
-  key: string,
+  auth: QweatherAuth | string,
   loc: LocationInfo,
 ): Promise<CurrentWeather> {
-  const auth = resolveAuth(key);
+  const resolvedAuth = resolveAuth(auth);
   const lat = loc.lat.toFixed(2);
   const lon = loc.lon.toFixed(2);
   return cached(db, `qweather:now:${loc.cityId}`, CACHE_TTL_MS.now, async () => {
     const body = (await requestQw(
-      () => buildRequest(host, `/weather/v1/current/${lat}/${lon}`, { lang: "zh" }, auth),
-      auth,
+      () => buildRequest(host, `/weather/v1/current/${lat}/${lon}`, { lang: "zh" }, resolvedAuth),
+      resolvedAuth,
       "weather/current",
     )) as Record<string, unknown>;
     const humidity = num(body.humidity, "humidity");
@@ -687,13 +674,20 @@ export function dailyForecastTtlMs(nowMs: number): number {
 export async function forecast(
   db: DatabaseSync,
   host: string,
-  key: string,
+  auth: QweatherAuth | string,
   loc: LocationInfo,
   days: 3 | 7,
 ): Promise<ForecastDay[]> {
-  const auth = resolveAuth(key);
+  const resolvedAuth = resolveAuth(auth);
   const lat = loc.lat.toFixed(2);
   const lon = loc.lon.toFixed(2);
+  // 3 天预报优先复用未过期的 7 天预报缓存（如早报刚拉过 7 天），避免白耗一次配额。
+  if (days === 3) {
+    const hit3 = getCache<ForecastDay[]>(db, `qweather:daily:3:${loc.cityId}`);
+    if (hit3 !== undefined) return hit3;
+    const hit7 = getCache<ForecastDay[]>(db, `qweather:daily:7:${loc.cityId}`);
+    if (hit7 !== undefined) return hit7.slice(0, 3);
+  }
   // 过期时刻按「请求发起时刻」换算成绝对值，但等响应回来（重试时可达数十秒）才写入：
   // 若按发起时刻算好「剩余毫秒」再延迟写入，过期时刻会被顺延到零点之后；
   // 若按写入时刻算，23:59 发起、00:00 返回的响应会活到**下一个**零点，首行仍是昨天。
@@ -709,9 +703,9 @@ export async function forecast(
             host,
             `/weather/v1/daily/${lat}/${lon}`,
             { days: String(days), lang: "zh" },
-            auth,
+            resolvedAuth,
           ),
-        auth,
+        resolvedAuth,
         "weather/daily",
       )) as { days?: Array<Record<string, unknown>> };
       // 缺失 days 说明响应不完整；静默变成空预报会让简报得出「适宜出行」的错误结论。
@@ -778,17 +772,17 @@ function alertLevelOf(color: unknown, severity: unknown): string {
 export async function alerts(
   db: DatabaseSync,
   host: string,
-  key: string,
+  auth: QweatherAuth | string,
   loc: LocationInfo,
   ttlMs: number = CACHE_TTL_MS.alerts,
 ): Promise<WeatherAlert[]> {
   const lat = loc.lat.toFixed(2);
   const lon = loc.lon.toFixed(2);
-  const auth = resolveAuth(key);
+  const resolvedAuth = resolveAuth(auth);
   return cached(db, `qweather:alerts:${lat},${lon}`, ttlMs, async () => {
     const body = (await requestQw(
-      () => buildRequest(host, `/weatheralert/v1/current/${lat}/${lon}`, {}, auth),
-      auth,
+      () => buildRequest(host, `/weatheralert/v1/current/${lat}/${lon}`, {}, resolvedAuth),
+      resolvedAuth,
       "weatheralert",
     )) as { code?: unknown; metadata?: unknown; alerts?: Array<Record<string, unknown>> };
     // v1 预警结构为 { id, eventType{name,code}, color{code}, severity, effectiveTime,
@@ -850,16 +844,17 @@ export function cnAqiCategory(aqi: number): string {
 export async function airQuality(
   db: DatabaseSync,
   host: string,
-  key: string,
+  auth: QweatherAuth | string,
   loc: LocationInfo,
 ): Promise<AirQuality> {
   const lat = loc.lat.toFixed(2);
   const lon = loc.lon.toFixed(2);
-  const auth = resolveAuth(key);
+  const resolvedAuth = resolveAuth(auth);
   return cached(db, `qweather:air:${lat},${lon}`, CACHE_TTL_MS.air, async () => {
     const body = (await requestAirQuality(
-      () => buildRequest(host, `/airquality/v1/current/${lat}/${lon}`, { lang: "zh" }, auth),
-      auth,
+      () =>
+        buildRequest(host, `/airquality/v1/current/${lat}/${lon}`, { lang: "zh" }, resolvedAuth),
+      resolvedAuth,
     )) as {
       indexes?: Array<Record<string, unknown>>;
       pollutants?: Array<Record<string, unknown>>;

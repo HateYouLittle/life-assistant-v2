@@ -12,7 +12,6 @@ import {
   type LocationInfo,
   currentWeather,
   resetQweatherStateForTests,
-  setQweatherAuth,
 } from "../src/core/qweather.js";
 import { v1Current } from "./helpers.js";
 
@@ -237,11 +236,10 @@ describe("QWeather：认证方式接入请求", () => {
   it("JWT 模式：URL 不带 key= 且带 Authorization: Bearer", async () => {
     const db = makeDb();
     const signer = createJwtSigner({ ...BASE_OPTS, privateKeyPath: keyPath });
-    setQweatherAuth({ mode: "jwt", signer });
     await withFetch(
       () => ({ body: NOW_BODY }),
       async (calls) => {
-        await currentWeather(db, HOST, "should-be-ignored", LOC);
+        await currentWeather(db, HOST, { mode: "jwt", signer }, LOC);
         assert.equal(calls.length, 1);
         const call = calls[0];
         assert.ok(call !== undefined);
@@ -255,11 +253,10 @@ describe("QWeather：认证方式接入请求", () => {
 
   it("API KEY 模式：URL 含 key= 且不带 Authorization 头", async () => {
     const db = makeDb();
-    setQweatherAuth({ mode: "key", apiKey: "test-key" });
     await withFetch(
       () => ({ body: NOW_BODY }),
       async (calls) => {
-        await currentWeather(db, HOST, "test-key", LOC);
+        await currentWeather(db, HOST, { mode: "key", apiKey: "test-key" }, LOC);
         const call = calls[0];
         assert.ok(call !== undefined);
         assert.match(call.url, /[?&]key=test-key/);
@@ -272,12 +269,11 @@ describe("QWeather：认证方式接入请求", () => {
   it("401：只请求一次即抛错，并给出 JWT 排查提示（不回显 token）", async () => {
     const db = makeDb();
     const signer = createJwtSigner({ ...BASE_OPTS, privateKeyPath: keyPath });
-    setQweatherAuth({ mode: "jwt", signer });
     await withFetch(
       () => ({ status: 401, body: { error: { title: "UNAUTHORIZED" } } }),
       async (calls) => {
         await assert.rejects(
-          () => currentWeather(db, HOST, "", { ...LOC, cityId: "U401" }),
+          () => currentWeather(db, HOST, { mode: "jwt", signer }, { ...LOC, cityId: "U401" }),
           (e: unknown) => {
             const message = e instanceof Error ? e.message : String(e);
             assert.match(message, /401/);
@@ -294,12 +290,17 @@ describe("QWeather：认证方式接入请求", () => {
 
   it("403（API KEY 模式）：只请求一次即抛错，并给出 API KEY 排查提示", async () => {
     const db = makeDb();
-    setQweatherAuth({ mode: "key", apiKey: "bad-key" });
     await withFetch(
       () => ({ status: 403, body: { error: { title: "NO CREDIT" } } }),
       async (calls) => {
         await assert.rejects(
-          () => currentWeather(db, HOST, "bad-key", { ...LOC, cityId: "U403" }),
+          () =>
+            currentWeather(
+              db,
+              HOST,
+              { mode: "key", apiKey: "bad-key" },
+              { ...LOC, cityId: "U403" },
+            ),
           (e: unknown) => {
             const message = e instanceof Error ? e.message : String(e);
             assert.match(message, /403/);
@@ -411,13 +412,19 @@ describe("config：QWeather 认证判定", () => {
     );
   });
 
-  it("两者都配：loadConfig 注入的 JWT 被客户端实际使用（URL 无 key、带 Authorization）", async () => {
+  it("两者都配：loadConfig 生成的 JWT 认证被客户端实际使用（URL 无 key、带 Authorization）", async () => {
     const db = makeDb();
-    loadConfig({ ...BASE, QWEATHER_API_HOST: HOST, QWEATHER_KEY: "api-key", ...JWT_ENV });
+    const cfg = loadConfig({
+      ...BASE,
+      QWEATHER_API_HOST: HOST,
+      QWEATHER_KEY: "api-key",
+      ...JWT_ENV,
+    });
+    assert.ok(cfg.qweatherAuth !== undefined);
     await withFetch(
       () => ({ body: NOW_BODY }),
       async (calls) => {
-        await currentWeather(db, HOST, "api-key", LOC);
+        await currentWeather(db, HOST, cfg.qweatherAuth as never, LOC);
         const call = calls[0];
         assert.ok(call !== undefined);
         assert.doesNotMatch(call.url, /key=/, "两者都配必须走 JWT");

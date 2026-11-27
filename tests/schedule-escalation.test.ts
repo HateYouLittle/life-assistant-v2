@@ -337,13 +337,13 @@ describe("schedule escalation：锚点不依赖 #0 行", () => {
     try {
       const id = addWithOffsets(env, [-30, 0]);
       catchupSweep(env.db);
-      assert.equal(statusOf(env, id, `${EVENT}#0`), "cancelled", "构造前提：#0 已被收敛");
-      assert.equal(statusOf(env, id, `${EVENT}#1`), "pending");
+      assert.equal(statusOf(env, id, `${EVENT}#-30`), "cancelled", "构造前提：提前偏移已被收敛");
+      assert.equal(statusOf(env, id, `${EVENT}#0`), "pending");
 
-      await fire(env, `${D}T10:00+08:00`); // #1（正点）触发 → 派生 #esc:1（09:00，已过期）
+      await fire(env, `${D}T10:00+08:00`); // #0（正点）触发 → 派生 #esc:1（09:00，已过期）
       await fire(env, `${D}T10:00+08:00`); // #esc:1 触发 → 派生 #esc:2
-      assert.equal(statusOf(env, id, `${EVENT}#1#esc:1`), "notified");
-      assert.equal(dueOf(env, id, `${EVENT}#1#esc:2`), iso(`${D}T14:00+08:00`));
+      assert.equal(statusOf(env, id, `${EVENT}#0#esc:1`), "notified");
+      assert.equal(dueOf(env, id, `${EVENT}#0#esc:2`), iso(`${D}T14:00+08:00`));
       assert.ok(
         reminders(env).some((p) => JSON.stringify(p.input.blocks).includes("仍未完成")),
         "晚录入也必须进入「截止已过、仍未完成」的加压提醒",
@@ -360,7 +360,7 @@ describe("schedule escalation：锚点不依赖 #0 行", () => {
       const id = addWithOffsets(env, [-30, 0]);
       await fire(env, `${D}T08:01+08:00`); // 两条都已到点，先后触发
       const escKeys = allKeys(env, id).filter((k) => k.includes("#esc:"));
-      assert.deepEqual(escKeys, [`${EVENT}#0#esc:1`], "同一事件只允许一条升级链");
+      assert.deepEqual(escKeys, [`${EVENT}#-30#esc:1`], "同一事件只允许一条升级链");
     } finally {
       cleanupTestEnv(env);
     }
@@ -566,14 +566,14 @@ describe("schedule escalation：complete 单次（occurrence_key）收敛派生�
       }) as { content: { text: string }[] };
       const id = (JSON.parse(result.content[0]?.text ?? "{}") as { 已创建: { id: string } }).已创建
         .id;
-      assert.equal(statusOf(env, id, `${EVENT}#1`), "pending", "正点那条应先排定");
+      assert.equal(statusOf(env, id, `${EVENT}#0`), "pending", "正点那条应先排定");
 
       await fire(env, `${D}T07:30+08:00`); // 提前那条触发
       assert.equal(reminders(env).length, 1);
 
-      tool(env, { action: "complete", id, occurrence_key: `${EVENT}#0` });
+      tool(env, { action: "complete", id, occurrence_key: `${EVENT}#-30` });
       assert.equal(
-        statusOf(env, id, `${EVENT}#1`),
+        statusOf(env, id, `${EVENT}#0`),
         "done",
         "完成一次发生应终结同一事件的全部提醒行（此前只收敛 :resend / #esc，正点仍会再推）",
       );
@@ -585,7 +585,7 @@ describe("schedule escalation：complete 单次（occurrence_key）收敛派生�
     }
   });
 
-  it("回归：用较晚的偏移完成时，锚在 #0 的升级链一并终结", async (t) => {
+  it("回归：用较晚的偏移完成时，锚在提前偏移的升级链一并终结", async (t) => {
     freeze(t, "2026-09-27");
     const env = makeTestEnv();
     try {
@@ -600,14 +600,14 @@ describe("schedule escalation：complete 单次（occurrence_key）收敛派生�
       const id = (JSON.parse(result.content[0]?.text ?? "{}") as { 已创建: { id: string } }).已创建
         .id;
 
-      await fire(env, `${D}T07:30+08:00`); // #0 触发并派生 #esc:1
-      assert.equal(statusOf(env, id, `${EVENT}#0#esc:1`), "pending");
+      await fire(env, `${D}T07:30+08:00`); // #-30 触发并派生 #esc:1
+      assert.equal(statusOf(env, id, `${EVENT}#-30#esc:1`), "pending");
 
-      // 用正点那条（#1）完成：以 #0 为锚点的升级行必须一并终结，
+      // 用正点那条（#0）完成：以 #-30 为锚点的升级行必须一并终结，
       // 否则 09:00 仍会推「截止已过 X 仍未完成」
-      tool(env, { action: "complete", id, occurrence_key: `${EVENT}#1` });
-      assert.equal(statusOf(env, id, `${EVENT}#0`), "done");
-      assert.equal(statusOf(env, id, `${EVENT}#0#esc:1`), "done");
+      tool(env, { action: "complete", id, occurrence_key: `${EVENT}#0` });
+      assert.equal(statusOf(env, id, `${EVENT}#-30`), "done");
+      assert.equal(statusOf(env, id, `${EVENT}#-30#esc:1`), "done");
 
       await fire(env, `${D}T09:00:30+08:00`); // +1h 阶梯时刻
       assert.equal(reminders(env).length, 1, "完成后升级链不得继续加压");
@@ -799,9 +799,9 @@ describe("schedule escalation：与 resend_minutes 互斥", () => {
       };
       assert.notEqual(updated.isError, true, updated.content[0]?.text);
 
-      await fire(env, `${D}T08:00+08:00`); // #1（正点）触发 → 派生 #1#esc:1（09:00）
+      await fire(env, `${D}T08:00+08:00`); // #0（正点）触发 → 派生 #0#esc:1（09:00）
       await fire(env, `${D}T08:30+08:00`); // 旧 :resend 的时点：应作废而不是再推强提醒
-      assert.equal(occRow(env, id, `${EVENT}#0:resend`)?.status, "cancelled");
+      assert.equal(occRow(env, id, `${EVENT}#-30:resend`)?.status, "cancelled");
       assert.ok(
         !reminders(env).some((p) => JSON.stringify(p.input.blocks).includes("强提醒")),
         "补上 escalation 后，遗留 :resend 不得再发强提醒",

@@ -4,7 +4,6 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { describe, it } from "node:test";
 import {
   cancelPendingDeliveries,
-  clearPushRoute,
   drainDue,
   EVENT_TYPE,
   publishGlobal,
@@ -15,7 +14,7 @@ import {
   setPushRouteEnabled,
   waitForDrain,
 } from "../src/core/notify.js";
-import { setSetting } from "../src/core/settings.js";
+import { deleteSetting, setSetting } from "../src/core/settings.js";
 import { notifyTool } from "../src/modules/notify/index.js";
 import { nowIso } from "../src/time.js";
 import { cleanupTestEnv, makeTestEnv, SECRET, type TestEnv } from "./helpers.js";
@@ -601,7 +600,7 @@ describe("outbox 投递", () => {
         deliveryRows(env.db).find((r) => r.notification_id === pub2.id);
       assert.equal(row2()?.status, "queued");
 
-      clearPushRoute(env.db, "default");
+      deleteSetting(env.db, "default", "push_route");
       await drainDue(env.db, env.config);
       assert.equal(row2()?.status, "fallback");
       assert.equal(row2()?.last_error, "route removed");
@@ -743,7 +742,7 @@ describe("outbox 投递", () => {
       });
       const row = (): Record<string, unknown> | undefined =>
         deliveryRows(env.db).find((r) => r.notification_id === pub.id);
-      clearPushRoute(env.db, "default");
+      deleteSetting(env.db, "default", "push_route");
       env.db
         .prepare("UPDATE deliveries SET status = 'fallback', last_error = 'route removed'")
         .run();

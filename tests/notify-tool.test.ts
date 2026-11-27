@@ -279,4 +279,22 @@ describe("notify 工具：action 分发", () => {
       cleanupTestEnv(env);
     }
   });
+
+  it("test：正文为纯文本而非 Markdown 表格", () => {
+    const env = makeTestEnv();
+    try {
+      const res = tool(env, { action: "test" });
+      assert.notEqual(res.isError, true, text(res));
+      const payload = JSON.parse(text(res)) as { 已发送测试通知: { id: string } };
+      const row = env.db
+        .prepare("SELECT body_md FROM notifications WHERE id = ?")
+        .get(payload.已发送测试通知.id) as { body_md: string } | undefined;
+      assert.ok(row !== undefined);
+      assert.doesNotMatch(row.body_md, /^\|.*\|$/m, "测试通知不应再包含 Markdown 表格");
+      assert.match(row.body_md, /Profile：default/);
+      assert.match(row.body_md, /这是一条通道测试通知/);
+    } finally {
+      cleanupTestEnv(env);
+    }
+  });
 });

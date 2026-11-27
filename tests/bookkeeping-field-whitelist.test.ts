@@ -131,7 +131,7 @@ describe("P2-21 未知字段显式拒绝", () => {
     }
   });
 
-  it("既有更具体的拒绝文案保留：export 的 from/to、update 的 ledger_id", () => {
+  it("既有更具体的拒绝文案保留（export 的 from/to），update 支持 ledger_id 迁移", () => {
     const env = makeTestEnv();
     try {
       const ledger = createLedger(env.db, "日用");
@@ -140,12 +140,15 @@ describe("P2-21 未知字段显式拒绝", () => {
       assert.equal(isErrorOf(from), true);
       assert.match(text(from), /只支持按自然月/);
 
-      const added = JSON.parse(text(t.expense({ action: "add", amount: 12 }))) as {
+      const otherLedger = createLedger(env.db, "餐饮专账");
+      const added = JSON.parse(
+        text(t.expense({ action: "add", ledger_id: ledger.id, amount: 12 })),
+      ) as {
         已记账: { id: string };
       };
-      const move = t.expense({ action: "update", id: added.已记账.id, ledger_id: ledger.id });
-      assert.equal(isErrorOf(move), true);
-      assert.match(text(move), /不支持更换账本/);
+      const move = t.expense({ action: "update", id: added.已记账.id, ledger_id: otherLedger.id });
+      assert.equal(isErrorOf(move), false, text(move));
+      assert.match(text(move), /餐饮专账/);
     } finally {
       cleanupTestEnv(env);
     }

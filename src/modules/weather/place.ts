@@ -1,16 +1,18 @@
 import type { DatabaseSync } from "node:sqlite";
 import { DateTime } from "luxon";
-import type { LocationInfo } from "../../core/qweather.js";
+import type { LocationInfo, QweatherAuth } from "../../core/qweather.js";
 import { cachedLocation, geoLookup } from "../../core/qweather.js";
 import type { ToolContext } from "../../core/registry.js";
 import { readSetting } from "../../core/settings.js";
 import { isDate, TZ, todayIso } from "../../time.js";
 
-export function requireQweather(ctx: ToolContext): { host: string; key: string } {
-  if (ctx.config.qweatherHost === undefined || ctx.config.qweatherKey === undefined) {
-    throw new Error("未配置 QWEATHER_API_HOST / QWEATHER_KEY，无法查询天气");
+export function requireQweather(ctx: ToolContext): { host: string; auth: QweatherAuth } {
+  if (ctx.config.qweatherHost === undefined || ctx.config.qweatherAuth === undefined) {
+    throw new Error(
+      "未配置 QWEATHER_API_HOST 与认证凭据（QWEATHER_KEY 或 QWEATHER_JWT_*），无法查询天气",
+    );
   }
-  return { host: ctx.config.qweatherHost, key: ctx.config.qweatherKey };
+  return { host: ctx.config.qweatherHost, auth: ctx.config.qweatherAuth };
 }
 
 /**
@@ -115,7 +117,7 @@ interface ResolvedPlace {
 export async function resolveProfilePlace(
   db: DatabaseSync,
   host: string,
-  key: string,
+  auth: QweatherAuth | string,
   defaultCity: string,
   profileId: string,
   cityCache: Map<string, LocationInfo>,
@@ -133,7 +135,7 @@ export async function resolveProfilePlace(
   if (saved !== null) return { loc: saved, travel: null };
   const cached = cityCache.get(defaultCity);
   if (cached !== undefined) return { loc: cached, travel: null };
-  const loc = await geoLookup(db, host, key, defaultCity);
+  const loc = await geoLookup(db, host, auth, defaultCity);
   cityCache.set(defaultCity, loc);
   return { loc, travel: null };
 }
@@ -146,14 +148,14 @@ export async function resolveToolPlace(
   ctx: ToolContext,
   city: string | undefined,
 ): Promise<ResolvedPlace> {
-  const { host, key } = requireQweather(ctx);
+  const { host, auth } = requireQweather(ctx);
   if (city !== undefined && city.trim() !== "") {
-    return { loc: await geoLookup(ctx.db, host, key, city), travel: null };
+    return { loc: await geoLookup(ctx.db, host, auth, city), travel: null };
   }
   return resolveProfilePlace(
     ctx.db,
     host,
-    key,
+    auth,
     ctx.config.defaultCity,
     ctx.profileId,
     new Map<string, LocationInfo>(),

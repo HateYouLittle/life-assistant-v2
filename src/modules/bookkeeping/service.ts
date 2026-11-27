@@ -660,6 +660,7 @@ export function getExpense(db: DatabaseSync, id: string): ExpenseRow | undefined
 }
 
 export interface ExpensePatch {
+  ledgerId?: string;
   amountCents?: number;
   category?: string;
   note?: string | null;
@@ -668,7 +669,7 @@ export interface ExpensePatch {
 
 /**
  * 更正一笔已记支出：只更新显式传入的字段，其余保持原值；校验口径与 addExpense 完全一致
- * （共用同一组归一函数）。记账人、创建时间与所属账本不参与编辑。
+ * （共用同一组归一函数）。支持迁至其它活跃账本（ledgerId）；记账人与创建时间不参与编辑。
  *
  * 编辑只做「更正」：不保留修改前值（见 README「已知取舍」第 14 条）。
  */
@@ -677,6 +678,13 @@ export function updateExpense(db: DatabaseSync, id: string, patch: ExpensePatch)
   if (existing === undefined) throw new Error(`账目不存在: ${id}`);
   const sets: string[] = [];
   const params: (string | number | null)[] = [];
+  if (patch.ledgerId !== undefined) {
+    const target = getLedger(db, patch.ledgerId);
+    if (target === undefined) throw new Error(`账本不存在: ${patch.ledgerId}`);
+    if (target.archived_at !== null) throw new Error(`账本已归档: ${target.name}`);
+    sets.push("ledger_id = ?");
+    params.push(target.id);
+  }
   if (patch.amountCents !== undefined) {
     assertValidAmountCents(patch.amountCents);
     sets.push("amount_cents = ?");
@@ -696,7 +704,7 @@ export function updateExpense(db: DatabaseSync, id: string, patch: ExpensePatch)
   }
   // 空 patch 不是「无操作成功」：调用方多半是漏传了参数，静默返回原值会让 agent 误以为改成了
   if (sets.length === 0) {
-    throw new Error("没有需要更新的字段（amount_cents/category/note/spent_on 至少一个）");
+    throw new Error("没有需要更新的字段（ledger_id/amount_cents/category/note/spent_on 至少一个）");
   }
   db.prepare(`UPDATE expenses SET ${sets.join(", ")} WHERE id = ?`).run(...params, id);
   return getExpense(db, id) as ExpenseRow;
@@ -706,7 +714,9 @@ export function updateExpense(db: DatabaseSync, id: string, patch: ExpensePatch)
  * 更正一笔支出（带分类字典归一）。`updateExpense` 不知道 Profile（导入/测试直接调用），
  * 因此把「别名 → 标准名」放在这一层：MCP 工具与 invokeTool 等写路径都走它。
  *
- * 只归一**本次显式传入**的 category；不传 category 时原值不动（不改已存在数据的分类）。
+ * - 显式传入 category 时按目标账本范围（家庭共享 / 个人私有）归一；
+ * - 跨账本迁移（ledgerId 变更）且未显式改分类时，若原分类在目标账本字典里命中别名，
+ *   也顺带归一到目标账本标准名（未命中则保持原值）。
  */
 export function updateExpenseChecked(
   db: DatabaseSync,
@@ -714,14 +724,28 @@ export function updateExpenseChecked(
   id: string,
   patch: ExpensePatch,
 ): ExpenseRow {
-  if (patch.category === undefined) return updateExpense(db, id, patch);
   const existing = getExpense(db, id);
-  const ledger = existing === undefined ? undefined : getLedger(db, existing.ledger_id);
-  const categoryScope = categoryScopeForLedger(ledger, profileId);
-  return updateExpense(db, id, {
-    ...patch,
-    category: normalizeCategory(db, categoryScope, patch.category),
-  });
+  const targetLedgerId = patch.ledgerId ?? existing?.ledger_id;
+  const targetLedger = targetLedgerId === undefined ? undefined : getLedger(db, targetLedgerId);
+  const categoryScope = categoryScopeForLedger(targetLedger, profileId);
+  if (patch.category !== undefined) {
+    return updateExpense(db, id, {
+      ...patch,
+      category: normalizeCategory(db, categoryScope, patch.category),
+    });
+  }
+  if (
+    patch.ledgerId !== undefined &&
+    existing !== undefined &&
+    patch.ledgerId !== existing.ledger_id &&
+    targetLedger !== undefined
+  ) {
+    const remapped = normalizeCategory(db, categoryScope, existing.category);
+    if (remapped !== existing.category) {
+      return updateExpense(db, id, { ...patch, category: remapped });
+    }
+  }
+  return updateExpense(db, id, patch);
 }
 
 export function deleteExpense(db: DatabaseSync, id: string): ExpenseRow {
@@ -734,7 +758,18 @@ export function deleteExpense(db: DatabaseSync, id: string): ExpenseRow {
 export function listExpenses(
   db: DatabaseSync,
   ledgerId: string,
-  opts: { from?: string; to?: string; by?: string; limit?: number; offset?: number } = {},
+  opts: {
+    from?: string;
+    to?: string;
+    by?: string;
+    /** 按分类过滤（支持单个或多个等价名，如标准名 + 原别名） */
+    category?: string;
+    categories?: string[];
+    /** 按备注或分类关键词过滤（不区分大小写子串匹配） */
+    keyword?: string;
+    limit?: number;
+    offset?: number;
+  } = {},
 ): { rows: ExpenseRow[]; total: number; hasMore: boolean } {
   const conditions = ["ledger_id = ?"];
   const params: (string | number)[] = [ledgerId];
@@ -750,6 +785,23 @@ export function listExpenses(
     conditions.push("created_by_profile = ?");
     params.push(opts.by);
   }
+  const catFilters = (opts.categories ?? (opts.category !== undefined ? [opts.category] : []))
+    .map((c) => c.trim())
+    .filter((c) => c !== "");
+  if (catFilters.length === 1) {
+    conditions.push("category = ?");
+    params.push(catFilters[0] as string);
+  } else if (catFilters.length > 1) {
+    conditions.push(`category IN (${catFilters.map(() => "?").join(", ")})`);
+    params.push(...catFilters);
+  }
+  const kw = opts.keyword?.trim() ?? "";
+  if (kw !== "") {
+    conditions.push(
+      "(instr(lower(COALESCE(note, '')), lower(?)) > 0 OR instr(lower(category), lower(?)) > 0)",
+    );
+    params.push(kw, kw);
+  }
   const where = conditions.join(" AND ");
   // 下限也要 clamp：SQLite 把负 LIMIT 当作「不限量」，limit:-1 会返回全表
   const limit = Math.max(1, Math.min(opts.limit ?? 20, 200));
@@ -764,7 +816,7 @@ export function listExpenses(
     const rows = db
       .prepare(
         // `id` 兜底：spent_on + created_at（毫秒）都可能并列（导入/快速连续记账），
-        // 排序键不唯一时 OFFSET 分页不能保证「页间不重复不跳行」。与 /api/expenses 同口径。
+        // 排序键不唯一时 OFFSET 分页不能保证「页间不重复不跳行」。
         `SELECT * FROM expenses WHERE ${where}
          ORDER BY spent_on DESC, created_at DESC, id DESC LIMIT ? OFFSET ?`,
       )
@@ -1121,181 +1173,4 @@ export function budgetStatus(db: DatabaseSync, ledgerId: string, ym: string): Bu
     }
     return { total, categories };
   });
-}
-
-/** 看板「支出明细」的逐笔行（含账本名）。 */
-export interface ExpenseEntry {
-  id: string;
-  ledger_id: string;
-  ledger_name: string;
-  amount_cents: number;
-  category: string;
-  note: string | null;
-  spent_on: string;
-  created_by_profile: string;
-}
-
-/** {@link expenseMonthAggregates} 的返回：各条查询的原始行，不做占比等派生计算。 */
-export interface ExpenseMonthAggregates {
-  /** 本月合计（分）与笔数 */
-  totals: { cents: number; count: number };
-  /** 按分类汇总，金额降序 */
-  categories: { category: string; cents: number; count: number }[];
-  /** 按天汇总，日期升序 */
-  daily: { date: string; cents: number }[];
-  /** 按账本汇总，金额降序 */
-  ledgers: { ledger_id: string; ledger_name: string; cents: number; count: number }[];
-  /** 本页逐笔（已按 limit/offset 分页） */
-  entries: ExpenseEntry[];
-  /** 上一个区间（prevFrom~prevTo）的合计（分） */
-  prevCents: number;
-}
-
-/**
- * 看板用的某月支出聚合：合计、分类、按天、按账本、分页逐笔、上月合计，共 6 条 SELECT。
- *
- * `profileId` 给了时：可见账本 = 家庭账本（owner_profile_id IS NULL）+ 该 Profile 的个人账本；
- * 缺省 = 只家庭账本（master 的「家庭看板」口径，保持历史行为）。
- *
- * 为什么账本过滤要下推到每一条 SQL：合计/分类/按天/按账本/逐笔/上月对照共用同一口径，
- * 只在 entries 上过滤会让卡片合计与明细对不上（且会把别人的个人账本金额算进总额）。
- *
- * 6 条独立 SELECT 包在 `withReadTransaction` 里取一致快照：并发写入时否则「合计」与
- * 「分类/明细」会对不上（与 summarizeExpenses 同口径）。
- *
- * @param db 数据库连接
- * @param opts.from 本期起始日（含，YYYY-MM-DD）
- * @param opts.to 本期结束日（含）
- * @param opts.prevFrom 对照期起始日（含）
- * @param opts.prevTo 对照期结束日（含）
- * @param opts.profileId 可选，带上则额外包含该 Profile 的个人账本
- * @param opts.limit 逐笔分页大小
- * @param opts.offset 逐笔分页起点
- */
-export function expenseMonthAggregates(
-  db: DatabaseSync,
-  opts: {
-    from: string;
-    to: string;
-    prevFrom: string;
-    prevTo: string;
-    profileId?: string;
-    limit: number;
-    offset: number;
-  },
-): ExpenseMonthAggregates {
-  const { from, to, prevFrom, prevTo, profileId, limit, offset } = opts;
-  // SQL 片段只由本文件拼出（不含用户输入），Profile id 始终走参数绑定
-  const ledgerFilter =
-    profileId === undefined
-      ? { sql: "l.owner_profile_id IS NULL", params: [] as string[] }
-      : {
-          sql: "(l.owner_profile_id IS NULL OR l.owner_profile_id = ?)",
-          params: [profileId],
-        };
-
-  return withReadTransaction(db, () => {
-    const totals = db
-      .prepare(
-        `SELECT COALESCE(SUM(e.amount_cents), 0) AS cents, COUNT(*) AS count
-       FROM expenses e JOIN ledgers l ON l.id = e.ledger_id
-       WHERE e.spent_on >= ? AND e.spent_on <= ? AND ${ledgerFilter.sql}`,
-      )
-      .get(from, to, ...ledgerFilter.params) as { cents: number; count: number };
-
-    const categories = db
-      .prepare(
-        `SELECT e.category, SUM(e.amount_cents) AS cents, COUNT(*) AS count FROM expenses e
-       JOIN ledgers l ON l.id = e.ledger_id
-       WHERE e.spent_on >= ? AND e.spent_on <= ? AND ${ledgerFilter.sql}
-       GROUP BY e.category ORDER BY cents DESC`,
-      )
-      .all(from, to, ...ledgerFilter.params) as {
-      category: string;
-      cents: number;
-      count: number;
-    }[];
-
-    const daily = db
-      .prepare(
-        `SELECT e.spent_on AS date, SUM(e.amount_cents) AS cents FROM expenses e
-       JOIN ledgers l ON l.id = e.ledger_id
-       WHERE e.spent_on >= ? AND e.spent_on <= ? AND ${ledgerFilter.sql}
-       GROUP BY e.spent_on ORDER BY e.spent_on`,
-      )
-      .all(from, to, ...ledgerFilter.params) as { date: string; cents: number }[];
-
-    const ledgers = db
-      .prepare(
-        `SELECT e.ledger_id AS ledger_id, l.name AS ledger_name, SUM(e.amount_cents) AS cents, COUNT(*) AS count
-       FROM expenses e JOIN ledgers l ON l.id = e.ledger_id
-       WHERE e.spent_on >= ? AND e.spent_on <= ? AND ${ledgerFilter.sql}
-       GROUP BY e.ledger_id ORDER BY cents DESC`,
-      )
-      .all(from, to, ...ledgerFilter.params) as {
-      ledger_id: string;
-      ledger_name: string;
-      cents: number;
-      count: number;
-    }[];
-
-    // 家庭看板只展示家庭账本；带 Profile 作用域时额外含**本人**个人账本（他人个人账本永不出现）。
-    // 排序补上 e.id 兜底：spent_on + created_at 完全相同的两条在分页时有稳定顺序，
-    // 否则 SQLite 的返回顺序不确定，翻页可能出现重复或漏行。
-    const entries = db
-      .prepare(
-        `SELECT e.id, e.ledger_id, l.name AS ledger_name, e.amount_cents, e.category,
-              e.note, e.spent_on, e.created_by_profile
-       FROM expenses e JOIN ledgers l ON l.id = e.ledger_id
-       WHERE e.spent_on >= ? AND e.spent_on <= ? AND ${ledgerFilter.sql}
-       ORDER BY e.spent_on DESC, e.created_at DESC, e.id DESC LIMIT ? OFFSET ?`,
-      )
-      .all(from, to, ...ledgerFilter.params, limit, offset) as unknown as ExpenseEntry[];
-
-    const prev = db
-      .prepare(
-        `SELECT COALESCE(SUM(e.amount_cents), 0) AS cents FROM expenses e
-       JOIN ledgers l ON l.id = e.ledger_id
-       WHERE e.spent_on >= ? AND e.spent_on <= ? AND ${ledgerFilter.sql}`,
-      )
-      .get(prevFrom, prevTo, ...ledgerFilter.params) as { cents: number };
-
-    return { totals, categories, daily, ledgers, entries, prevCents: prev.cents };
-  });
-}
-
-/**
- * 账本计数（状态页用）：profileId 缺省 = 只数家庭账本；给定 = 家庭 + 该 Profile 的个人账本。
- * archived=true 数已归档的，否则数活动的。
- */
-export function countLedgers(
-  db: DatabaseSync,
-  opts: { archived: boolean; profileId?: string },
-): number {
-  const archivedCond = opts.archived ? "archived_at IS NOT NULL" : "archived_at IS NULL";
-  const row =
-    opts.profileId === undefined
-      ? (db
-          .prepare(
-            `SELECT COUNT(*) AS n FROM ledgers WHERE ${archivedCond} AND owner_profile_id IS NULL`,
-          )
-          .get() as { n: number } | undefined)
-      : (db
-          .prepare(
-            `SELECT COUNT(*) AS n FROM ledgers
-               WHERE ${archivedCond} AND (owner_profile_id IS NULL OR owner_profile_id = ?)`,
-          )
-          .get(opts.profileId) as { n: number } | undefined);
-  return row?.n ?? 0;
-}
-
-/** 活动的家庭账本（预算看板用），按名称、id 排序 */
-export function listActiveFamilyLedgers(db: DatabaseSync): { id: string; name: string }[] {
-  return db
-    .prepare(
-      `SELECT id, name FROM ledgers
-       WHERE owner_profile_id IS NULL AND archived_at IS NULL
-       ORDER BY name, id`,
-    )
-    .all() as { id: string; name: string }[];
 }

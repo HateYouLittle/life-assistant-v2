@@ -125,7 +125,7 @@ function isPrivateOrLoopbackIp(rawIp: string): boolean {
  */
 export function clientAddress(req: IncomingMessage, trustProxy: boolean): string {
   const remote = req.socket?.remoteAddress;
-  if (trustProxy && (remote === undefined || isPrivateOrLoopbackIp(remote))) {
+  if (trustProxy && remote !== undefined && isPrivateOrLoopbackIp(remote)) {
     const forwarded = req.headers["x-forwarded-for"];
     const raw = Array.isArray(forwarded) ? forwarded[0] : forwarded;
     if (typeof raw === "string" && raw.trim() !== "") {

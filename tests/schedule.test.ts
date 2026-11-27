@@ -1017,16 +1017,16 @@ describe("schedule 工具：更新不静默丢提醒", () => {
     return created;
   }
 
-  it("新增提醒偏移会真正补上新的提醒行（此前被 #0 存在性检查吞掉）", () => {
+  it("新增提醒偏移会真正补上新的提醒行（按偏移值做 key）", () => {
     const env = makeTestEnv();
     try {
       const created = addDaily(env);
       assert.ok(keysOf(env, created.id).some((k) => k.endsWith("#0")));
-      assert.ok(!keysOf(env, created.id).some((k) => k.endsWith("#1")));
+      assert.ok(!keysOf(env, created.id).some((k) => k.endsWith("#-30")));
 
       updateSchedule(env.db, "default", created.id, { remindOffsets: [-30, 0] });
       assert.ok(
-        keysOf(env, created.id).some((k) => k.endsWith("#1")),
+        keysOf(env, created.id).some((k) => k.endsWith("#-30")),
         `新增偏移必须物化，实际 ${JSON.stringify(keysOf(env, created.id))}`,
       );
     } finally {
@@ -1064,23 +1064,23 @@ describe("schedule 工具：更新不静默丢提醒", () => {
         resendMinutes: 0,
         workdayFilter: "any",
       });
-      // 提前 30 分钟那条已过（#0 已发出），正点那条未到（#1 pending）
+      // 提前 30 分钟那条已过（#-30 已发出），正点那条未到（#0 pending）
       await fireDue(env.db, envServices(env), now());
       const statusOf = (key: string): unknown =>
         occurrenceRows(env, created.id).find((r) => r.occurrence_key === key)?.status;
-      assert.equal(statusOf(`${keyBase}#0`), "notified");
-      assert.equal(statusOf(`${keyBase}#1`), "pending");
+      assert.equal(statusOf(`${keyBase}#-30`), "notified");
+      assert.equal(statusOf(`${keyBase}#0`), "pending");
 
       updateSchedule(env.db, "default", created.id, { title: "改标题" });
       assert.equal(
-        statusOf(`${keyBase}#1`),
+        statusOf(`${keyBase}#0`),
         "pending",
         "同事件尚未触发的提醒不能因 update 被删除（曾整条丢失）",
       );
 
       updateSchedule(env.db, "default", created.id, { remindOffsets: [-30, 0, 30] });
       assert.equal(
-        statusOf(`${keyBase}#2`),
+        statusOf(`${keyBase}#30`),
         "pending",
         "新增偏移应补到当前事件，而不是只从下一次发生开始",
       );
@@ -1353,7 +1353,7 @@ describe("schedule update：rewind 只作用于进行中的最近事件", () => 
     }
   });
 
-  /** count=3 daily：前两个事件全 notified，最近事件 #0 notified + #1 pending（进行中） */
+  /** count=3 daily：前两个事件全 notified，最近事件 #-30 notified + #0 pending（进行中） */
   function seedLiveLastEvent(env: TestEnv) {
     const created = createSchedule(env.db, "default", {
       ...onceInput("09:00"),
@@ -1370,7 +1370,7 @@ describe("schedule update：rewind 只作用于进行中的最近事件", () => 
     ).m;
     env.db
       .prepare(
-        "UPDATE occurrences SET status = 'pending' WHERE schedule_id = ? AND event_at = ? AND substr(occurrence_key, -2) = '#1'",
+        "UPDATE occurrences SET status = 'pending' WHERE schedule_id = ? AND event_at = ? AND substr(occurrence_key, -2) = '#0'",
       )
       .run(created.id, lastAt);
     return { created };
@@ -1436,7 +1436,7 @@ describe("schedule update：rewind 只作用于进行中的最近事件", () => 
   });
 
   /**
-   * P1-1 的真实场景：**无 count** 的 daily + 双偏移，今天 #0 已 notified、#1 仍 pending。
+   * P1-1 的真实场景：**无 count** 的 daily + 双偏移，今天 #-30 已 notified、#0 仍 pending。
    * 物化预填 62 天，旧实现的 `MAX(event_at)` 恒为远期全 pending 事件 → 恒不 rewind。
    */
   function seedLiveTodayEvent(env: TestEnv) {
@@ -1450,7 +1450,7 @@ describe("schedule update：rewind 只作用于进行中的最近事件", () => 
       .prepare(
         "UPDATE occurrences SET status = 'notified' WHERE schedule_id = ? AND occurrence_key = ?",
       )
-      .run(created.id, `${todayPrefix}#0`);
+      .run(created.id, `${todayPrefix}#-30`);
     const maxAt = (
       env.db
         .prepare("SELECT MAX(event_at) AS m FROM occurrences WHERE schedule_id = ?")
@@ -1477,10 +1477,10 @@ describe("schedule update：rewind 只作用于进行中的最近事件", () => 
         String(r.occurrence_key).startsWith(todayPrefix),
       );
       assert.deepEqual(
-        rows.map((r) => [String(r.occurrence_key).slice(-2), r.status]),
+        rows.map((r) => [String(r.occurrence_key).slice(todayPrefix.length), r.status]),
         [
-          ["#0", "notified"],
-          ["#1", "pending"],
+          ["#-30", "notified"],
+          ["#0", "pending"],
         ],
         `当天兄弟提醒不得因改标题丢失，实际 ${JSON.stringify(rows)}`,
       );
@@ -1504,15 +1504,38 @@ describe("schedule update：rewind 只作用于进行中的最近事件", () => 
       const rows = occurrenceRows(env, created.id).filter((r) =>
         String(r.occurrence_key).startsWith(todayPrefix),
       );
-      // #0 保持 notified（INSERT OR IGNORE 吸收既有行），#1 被补回，#2 是新偏移
+      // #-30 保持 notified（INSERT OR IGNORE 吸收既有行），#0 被补回，#15 是新偏移
       assert.deepEqual(
-        rows.map((r) => [String(r.occurrence_key).slice(-2), r.status]),
+        rows.map((r) => [String(r.occurrence_key).slice(todayPrefix.length), r.status]),
         [
-          ["#0", "notified"],
-          ["#1", "pending"],
-          ["#2", "pending"],
+          ["#-30", "notified"],
+          ["#0", "pending"],
+          ["#15", "pending"],
         ],
         `被删掉的当天 pending 兄弟提醒必须重建，实际 ${JSON.stringify(rows)}`,
+      );
+    } finally {
+      cleanupTestEnv(env);
+    }
+  });
+
+  it("在已触发偏移前方插入更早偏移或重排顺序时，不撞主键也不丢新偏移", () => {
+    const env = makeTestEnv();
+    try {
+      const { created, todayPrefix } = seedLiveTodayEvent(env);
+      // #-30 已 notified、#0 仍 pending；现在在前方插入 -60 并调换顺序
+      updateSchedule(env.db, "default", created.id, { remindOffsets: [-60, 0, -30] });
+      const rows = occurrenceRows(env, created.id).filter((r) =>
+        String(r.occurrence_key).startsWith(todayPrefix),
+      );
+      assert.deepEqual(
+        rows.map((r) => [String(r.occurrence_key).slice(todayPrefix.length), r.status]),
+        [
+          ["#-60", "pending"],
+          ["#-30", "notified"],
+          ["#0", "pending"],
+        ],
+        `按偏移值做 key 后，插入更早偏移或调换顺序不得撞上已触发的 #-30，实际 ${JSON.stringify(rows)}`,
       );
     } finally {
       cleanupTestEnv(env);
@@ -1524,14 +1547,14 @@ describe("schedule update：rewind 只作用于进行中的最近事件", () => 
     try {
       const { created, todayPrefix } = seedLiveTodayEvent(env);
       const snoozed = snoozeSchedule(env.db, "default", created.id, {
-        occurrenceKey: `${todayPrefix}#1`,
+        occurrenceKey: `${todayPrefix}#0`,
         minutes: 30,
       });
 
       updateSchedule(env.db, "default", created.id, { title: "改个名" });
 
       const row = occurrenceRows(env, created.id).find(
-        (r) => String(r.occurrence_key) === `${todayPrefix}#1`,
+        (r) => String(r.occurrence_key) === `${todayPrefix}#0`,
       );
       assert.equal(row?.status, "pending");
       assert.equal(
@@ -1851,7 +1874,7 @@ describe("schedule upcoming：只剩派生行的事件不出现（M1）", () => 
       );
       const mine = up.即将到来.filter((item) => item.id === created.id);
       assert.equal(mine.length, 1, "同一事件的多条提醒行只能出现一条");
-      assert.equal(mine[0]?.occurrence_key, `${day(1)}T09:00#0`);
+      assert.equal(mine[0]?.occurrence_key, `${day(1)}T09:00#-60`);
       const snoozed = tool(env, {
         action: "snooze",
         id: created.id,

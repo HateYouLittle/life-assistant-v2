@@ -80,7 +80,11 @@ export function resetCrossYearRecheck(): void {
  * 不会产生重复提醒。锚点取**今天**：过去的日期不补（避免生成一条早已过期的提醒），
  * 未来的日期照常补。返回实际复核过的日程数。
  */
-export function recheckCrossYearOccurrences(db: DatabaseSync, updatedYears: number[]): number {
+export function recheckCrossYearOccurrences(
+  db: DatabaseSync,
+  updatedYears: number[],
+  at: DateTime = now(),
+): number {
   const windows = updatedYears
     .filter((year) => Number.isInteger(year))
     .map((year) => ({ from: `${year - 1}-12-25`, to: `${year - 1}-12-31` }));
@@ -88,7 +92,7 @@ export function recheckCrossYearOccurrences(db: DatabaseSync, updatedYears: numb
   const rows = db
     .prepare("SELECT * FROM schedules WHERE status = 'active' AND workday_filter != 'any'")
     .all() as unknown as ScheduleRow[];
-  const today = todayIso();
+  const today = at.setZone(TZ).toISODate() ?? todayIso();
   let touched = 0;
   for (const row of rows) {
     try {
@@ -111,8 +115,8 @@ export function recheckCrossYearOccurrences(db: DatabaseSync, updatedYears: numb
         const toExclusive = DateTime.fromISO(win.to, { zone: TZ }).plus({ days: 1 });
         for (const occ of pending) {
           if (!isNormalReminderKey(occ.occurrence_key)) continue; // 派生行的有效性由 fireDue 复核
-          const at = DateTime.fromISO(occ.event_at, { zone: TZ });
-          if (!at.isValid || at < from || at >= toExclusive) continue;
+          const occAt = DateTime.fromISO(occ.event_at, { zone: TZ });
+          if (!occAt.isValid || occAt < from || occAt >= toExclusive) continue;
           const dateISO = instantToLocalDate(occ.event_at);
           const cls = dayType(db, dateISO);
           if (cls === "unknown") continue; // 仍不权威：留着，下次数据齐了再复核
@@ -131,9 +135,12 @@ export function recheckCrossYearOccurrences(db: DatabaseSync, updatedYears: numb
           if (dateISO === null || dateISO < today) continue; // 过去不补（不生成过期提醒）
           const cls = dayType(db, dateISO);
           if (cls === "unknown" || !workdayFilterMatches(row.workday_filter, cls)) continue;
+          const eventHead = `${dateISO}T${row.time}#`;
           const existingRow = db
-            .prepare("SELECT 1 FROM occurrences WHERE schedule_id = ? AND occurrence_key = ?")
-            .get(row.id, `${dateISO}T${row.time}#0`);
+            .prepare(
+              "SELECT 1 FROM occurrences WHERE schedule_id = ? AND substr(occurrence_key, 1, ?) = ? LIMIT 1",
+            )
+            .get(row.id, eventHead.length, eventHead);
           if (existingRow === undefined) {
             missing = true;
             trackWindow(win.from);
@@ -141,7 +148,11 @@ export function recheckCrossYearOccurrences(db: DatabaseSync, updatedYears: numb
         }
       }
       if (cancelled === 0 && !missing) continue;
-      materializeSchedule(db, row, { rewind: true, rewindFrom: earliestWindowFrom ?? today });
+      materializeSchedule(db, row, {
+        rewind: true,
+        rewindFrom: earliestWindowFrom ?? today,
+        nowAt: at,
+      });
       updateNextRunAt(db, row.id);
       touched += 1;
       logger.info(
@@ -159,15 +170,15 @@ export function recheckCrossYearOccurrences(db: DatabaseSync, updatedYears: numb
  * 跨年复核的进程内触发闸：每个「下一年度」只跑一次，且必须等它 status='ready'
  * （数据没到就留到下次 tick，不空转）。返回本次复核的日程数。
  */
-export function recheckCrossYearOnce(db: DatabaseSync): number {
-  const nextYear = now().year + 1;
+export function recheckCrossYearOnce(db: DatabaseSync, at: DateTime = now()): number {
+  const nextYear = at.setZone(TZ).year + 1;
   if (crossYearRechecked.has(nextYear)) return 0;
   const meta = db.prepare("SELECT status FROM cn_holiday_years WHERE year = ?").get(nextYear) as
     | { status: string }
     | undefined;
   if (meta?.status !== "ready") return 0;
   crossYearRechecked.add(nextYear);
-  return recheckCrossYearOccurrences(db, [nextYear]);
+  return recheckCrossYearOccurrences(db, [nextYear], at);
 }
 
 export function insertSchedule(
@@ -307,7 +318,7 @@ export interface MaterializeOptions {
   /**
    * true：从回退锚点（缺省「最近一个事件」）本身开始产出（而不是严格晚于它）。
    * update 会删掉所有 pending 的正常提醒行并立即重物化；若不回退，被删掉的
-   * 兄弟偏移（如 #0 已 notified、#1 仍 pending）不会重现，用户永久丢失该次提醒。
+   * 兄弟偏移（如 #-30 已 notified、#0 仍 pending）不会重现，用户永久丢失该次提醒。
    * INSERT OR IGNORE 保证回退不会重复既有行；调用方必须先经 latestInterruptedEvent 判定。
    */
   rewind?: boolean;
@@ -317,6 +328,11 @@ export interface MaterializeOptions {
    * MAX(event_at) 会落在那些更晚的终态行上，光靠 rewind 会跳过真正要补的事件。
    */
   rewindFrom?: string;
+  /**
+   * 物化参考时刻（默认 now()）：tickSchedules 传入本轮统一时刻 `at`，
+   * 避免同一轮 tick 内跨分钟边界前后判定不一致。
+   */
+  nowAt?: DateTime;
 }
 
 /** 物化接下来一段时间的 occurrence（含提醒偏移）；节假日数据缺失时暂停在该日期之前 */
@@ -326,6 +342,7 @@ export function materializeSchedule(
   opts: MaterializeOptions = {},
 ): void {
   if (row.status !== "active") return;
+  const currentAt = opts.nowAt ?? now();
   const rec = parseRecurrence(row.recurrence_json);
   // 已有事件按**本地日历日**去重：同一事件改 time 后 event_at 变化，但仍是同一天、
   // 同一次发生，不能计成新事件（否则 count 会凭空多出一次）。
@@ -341,7 +358,7 @@ export function materializeSchedule(
   // 但仍是同一个日历日，不会新增日历日数量；因此这里不能因「已有事件数达上限」提前返回。
   if (rec?.count !== undefined && existing >= rec.count && opts.rewind !== true) {
     updateNextRunAt(db, row.id);
-    finalizeExhaustedSchedule(db, row, existing);
+    finalizeExhaustedSchedule(db, row, existing, currentAt);
     return;
   }
   const source = sourceOf(row);
@@ -351,10 +368,10 @@ export function materializeSchedule(
       "SELECT MAX(event_at) AS m FROM occurrences WHERE schedule_id = ? AND status != 'cancelled'",
     )
     .get(row.id) as { m: string | null };
-  let after =
+  let after: DateTime =
     last.m !== null
       ? DateTime.fromISO(last.m, { zone: TZ })
-      : now().minus({ days: 1 }).startOf("day");
+      : currentAt.setZone(TZ).minus({ days: 1 }).startOf("day");
   if (opts.rewind === true && last.m !== null) {
     // 回退一天：nextDate 会把锚点事件本身再次产出（若它在当前规则下成立），
     // 既有行被 INSERT OR IGNORE 吸收，缺失的偏移行被补回。
@@ -362,8 +379,8 @@ export function materializeSchedule(
     const anchorAt = DateTime.fromISO(anchor, { zone: TZ });
     if (anchorAt.isValid) after = anchorAt.minus({ days: 1 });
   }
-  const horizon = now().plus({ days: FAR_HORIZON_DAYS });
-  const nearHorizon = now().plus({ days: NEAR_HORIZON_DAYS });
+  const horizon = currentAt.plus({ days: FAR_HORIZON_DAYS });
+  const nearHorizon = currentAt.plus({ days: NEAR_HORIZON_DAYS });
 
   // 首条豁免：该日程当前一条 pending 都没有时，允许越过近端地平线物化恰好 1 条，
   // 保证「下一条」永远可见。资格取自入库状态（而非本轮是否插入过），
@@ -411,20 +428,20 @@ export function materializeSchedule(
       `INSERT OR IGNORE INTO occurrences (schedule_id, occurrence_key, event_at, due_at, status)
        VALUES (?, ?, ?, ?, 'pending')`,
     );
-    // 逐偏移 INSERT OR IGNORE：只要有一条真的写入，就说明这个「事件」是新的。
-    // 这样既能在提醒偏移变化时补回缺失的偏移行（不静默丢提醒），
-    // 又不会把已存在事件重复计入 count。
+    // 逐偏移 INSERT OR IGNORE：用偏移分钟值本身（如 #-30、#0）而不是数组下标做 key，
+    // 调整偏移顺序或在前方插入更早偏移时不会撞上已触发行的主键而被静默吞掉；
+    // 只要有一条真的写入，就说明这个「事件」是新的。
     let insertedEvent = false;
-    offsets.forEach((offsetMinutes, idx) => {
+    for (const offsetMinutes of offsets) {
       const due = DateTime.fromISO(eventAt).plus({ minutes: offsetMinutes });
       const result = insert.run(
         row.id,
-        `${prefix}#${idx}`,
+        `${prefix}#${offsetMinutes}`,
         eventAt,
         due.toUTC().toISO() ?? eventAt,
       );
       if (Number(result.changes) > 0) insertedEvent = true;
-    });
+    }
     if (insertedEvent) {
       // 既有日历日补偏移行不算新事件（否则 count 日程会被补齐动作提前耗尽上限）
       if (!existingDates.has(dateISO)) {
@@ -437,7 +454,7 @@ export function materializeSchedule(
     if (rec?.count !== undefined && existing >= rec.count) break;
   }
   updateNextRunAt(db, row.id);
-  finalizeExhaustedSchedule(db, row, existing);
+  finalizeExhaustedSchedule(db, row, existing, currentAt);
 }
 
 /**
@@ -454,7 +471,12 @@ export function materializeSchedule(
  * 终态只有 `done` 一种，与 P2-1（complete all=true）/ P2-2（一次性待办 skip）同口径。
  * 一次性日程（recurrence 为 null）不在此处收尾：它们的收尾入口是 complete/skip。
  */
-function finalizeExhaustedSchedule(db: DatabaseSync, row: ScheduleRow, existing: number): void {
+function finalizeExhaustedSchedule(
+  db: DatabaseSync,
+  row: ScheduleRow,
+  existing: number,
+  at: DateTime = now(),
+): void {
   if (row.status !== "active") return;
   let rec: Recurrence | null;
   try {
@@ -470,13 +492,13 @@ function finalizeExhaustedSchedule(db: DatabaseSync, row: ScheduleRow, existing:
   const pending = db.prepare(openSql).get(row.id) as { n: number };
   if (pending.n > 0) return;
   const countReached = rec.count !== undefined && existing >= rec.count;
-  const untilReached = recurrenceExhausted(sourceOf(row), now());
+  const untilReached = recurrenceExhausted(sourceOf(row), at);
   if (!countReached && !untilReached) return;
   const result = db
     .prepare(
       "UPDATE schedules SET status = 'done', updated_at = ? WHERE id = ? AND status = 'active'",
     )
-    .run(nowIso(), row.id);
+    .run(at.toUTC().toISO() ?? nowIso(), row.id);
   if (Number(result.changes) > 0) {
     logger.info(
       `日程「${row.title}」(${row.id}) 的循环规则已耗尽（${countReached ? "count 已达上限" : "until 已过"}）且无待发提醒，已置为 done`,
@@ -485,10 +507,11 @@ function finalizeExhaustedSchedule(db: DatabaseSync, row: ScheduleRow, existing:
 }
 
 /**
- * 正常提醒行 key 形如 `<日期>T<时刻>#<偏移序号>`；`:resend` 与 `#esc:N` 是派生行。
+ * 正常提醒行 key 形如 `<日期>T<时刻>#<偏移分钟>`（如 `#-30`、`#0`，兼容旧库 `#<序号>`）；
+ * `:resend`、`:followup` 与 `#esc:N` 是派生行。
  * 派生行的 due_at 由触发前校验按父事件重新计算（见 resendDueOrNull / escalationDueOrNull），
  * 手工改期会被下一次校验覆盖，因此 snooze/skip 的单次处置只面向正常提醒行。
  */
 export function isNormalReminderKey(key: string): boolean {
-  return /#\d+$/.test(key);
+  return /#-?\d+$/.test(key);
 }

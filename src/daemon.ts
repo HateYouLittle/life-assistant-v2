@@ -10,7 +10,12 @@ import { DateTime } from "luxon";
 import cron from "node-cron";
 import { z } from "zod";
 import { bindHost, loadConfig, parseProfileId, type ResolvedConfig, urlHost } from "./config.js";
-import { bearerToken, resolveIdentity, tokenFingerprint } from "./core/auth.js";
+import {
+  bearerToken,
+  createIdentityResolver,
+  type Identity,
+  tokenFingerprint,
+} from "./core/auth.js";
 import { openDatabase } from "./core/database.js";
 import { createInFlightTracker, type InFlightTracker, waitWithTimeout } from "./core/inflight.js";
 import { createJobRunner, type JobRunner } from "./core/job-runner.js";
@@ -61,10 +66,59 @@ const JOB_SHUTDOWN_WAIT_MS = 10_000;
 /** 停机时等在途 HTTP/MCP 请求收敛的上界：写工具可能发通知（webhook 单次 10s 超时），取 8s */
 const HTTP_SHUTDOWN_WAIT_MS = 8_000;
 
+interface SessionStore {
+  sessions: Map<string, Session>;
+  profileIdFor(sessionId: string, fallback: string): string;
+  sweep(nowMs?: number): number;
+  closeStandaloneSse(): void;
+  closeAll(): void;
+}
+
+function createSessionStore(): SessionStore {
+  const sessions = new Map<string, Session>();
+  const drop = (sessionId: string, session: Session): void => {
+    sessions.delete(sessionId);
+    session.server.close().catch((e) => logger.debug(`关闭 MCP 会话失败: ${errorMessage(e)}`));
+  };
+  return {
+    sessions,
+    profileIdFor(sessionId: string, fallback: string): string {
+      return sessions.get(sessionId)?.profileId ?? fallback;
+    },
+    sweep(nowMs: number = Date.now()): number {
+      let removed = 0;
+      for (const [id, session] of sessions) {
+        if (nowMs - session.lastSeen > SESSION_IDLE_MS) {
+          drop(id, session);
+          removed += 1;
+        }
+      }
+      if (sessions.size > MAX_SESSIONS) {
+        const oldest = [...sessions.entries()].sort((a, b) => a[1].lastSeen - b[1].lastSeen);
+        for (const [id, session] of oldest.slice(0, sessions.size - MAX_SESSIONS)) {
+          drop(id, session);
+          removed += 1;
+        }
+      }
+      if (removed > 0) logger.debug(`回收 MCP 会话 ${removed} 个，当前 ${sessions.size} 个`);
+      return removed;
+    },
+    closeStandaloneSse(): void {
+      for (const session of sessions.values()) {
+        session.transport.closeStandaloneSSEStream();
+      }
+    },
+    closeAll(): void {
+      for (const [id, session] of [...sessions]) drop(id, session);
+    },
+  };
+}
+
 async function buildMcpServer(
   profileId: string,
   db: DatabaseSync,
   config: ResolvedConfig,
+  store: SessionStore,
 ): Promise<{ server: McpServer; transport: StreamableHTTPServerTransport }> {
   const server = new McpServer({ name: "life-assistant", version: VERSION });
   const services = createServices(db, config);
@@ -82,7 +136,7 @@ async function buildMcpServer(
         const ctx: ToolContext = {
           profileId:
             extra.sessionId !== undefined
-              ? profileIdForSession(extra.sessionId, profileId)
+              ? store.profileIdFor(extra.sessionId, profileId)
               : profileId,
           db,
           config,
@@ -103,46 +157,15 @@ async function buildMcpServer(
       // 1) 纯 pull / 只读型 Profile 在 initialize 返回时即已落库，能收到简报也能被转账本；
       // 2) 非 initialize 的无效请求被 transport 拒绝时不会触发此回调，避免制造幽灵 Profile。
       ensureProfile(db, profileId);
-      sessions.set(sessionId, { profileId, server, transport, lastSeen: Date.now() });
+      store.sessions.set(sessionId, { profileId, server, transport, lastSeen: Date.now() });
     },
     onsessionclosed: (sessionId) => {
-      sessions.delete(sessionId);
+      store.sessions.delete(sessionId);
       logger.debug(`MCP 会话关闭: ${sessionId}`);
     },
   });
   await server.connect(transport);
   return { server, transport };
-}
-
-const sessions = new Map<string, Session>();
-
-function profileIdForSession(sessionId: string, fallback: string): string {
-  return sessions.get(sessionId)?.profileId ?? fallback;
-}
-
-function dropSession(sessionId: string, session: Session): void {
-  sessions.delete(sessionId);
-  session.server.close().catch((e) => logger.debug(`关闭 MCP 会话失败: ${errorMessage(e)}`));
-}
-
-/** 回收空闲/超量会话（daemon 每 20s 调用；导出以便测试） */
-export function sweepSessions(nowMs: number = Date.now()): number {
-  let removed = 0;
-  for (const [id, session] of sessions) {
-    if (nowMs - session.lastSeen > SESSION_IDLE_MS) {
-      dropSession(id, session);
-      removed += 1;
-    }
-  }
-  if (sessions.size > MAX_SESSIONS) {
-    const oldest = [...sessions.entries()].sort((a, b) => a[1].lastSeen - b[1].lastSeen);
-    for (const [id, session] of oldest.slice(0, sessions.size - MAX_SESSIONS)) {
-      dropSession(id, session);
-      removed += 1;
-    }
-  }
-  if (removed > 0) logger.debug(`回收 MCP 会话 ${removed} 个，当前 ${sessions.size} 个`);
-  return removed;
 }
 
 const SECURITY_HEADERS = {
@@ -155,17 +178,15 @@ async function handleMcp(
   res: ServerResponse,
   db: DatabaseSync,
   config: ResolvedConfig,
+  store: SessionStore,
+  resolveReqIdentity: (req: IncomingMessage) => Identity | null,
 ): Promise<void> {
   // 只接受 Authorization: Bearer。/mcp 不接受 ?token= —— URL 会进入访问日志、
-  // 浏览器历史与 Referer，凭据不应出现在那里（状态页仍支持 ?token= 首次引导）。
+  // 浏览器历史与 Referer，凭据不应出现在那里。
   //
   // 身份解析：配了 PROFILE_TOKENS_JSON 时，Profile token 直接绑定该 Profile
-  // （不再信任 X-Hermes-Profile 自报）；master token 仍可按头切换（看板/运维/兼容旧部署）。
-  const identity = resolveIdentity({
-    masterToken: config.webApiToken,
-    profileTokens: config.profileTokens,
-    authorization: req.headers.authorization,
-  });
+  // （不再信任 X-Hermes-Profile 自报）；master token 仍可按头切换（运维/兼容旧部署）。
+  const identity = resolveReqIdentity(req);
   if (identity === null) {
     incCounter("auth_failed_total");
     // 来源在 TRUST_PROXY=1 时取自 X-Forwarded-For：净化+截断后再落单行日志。
@@ -188,7 +209,7 @@ async function handleMcp(
 
   const headerSession = req.headers["mcp-session-id"];
   if (typeof headerSession === "string" && headerSession !== "") {
-    const session = sessions.get(headerSession);
+    const session = store.sessions.get(headerSession);
     if (session === undefined) {
       res.writeHead(404, { "Content-Type": "application/json", ...SECURITY_HEADERS });
       res.end(
@@ -230,7 +251,7 @@ async function handleMcp(
   }
 
   const rawProfile = req.headers["x-hermes-profile"];
-  let profileId = "default";
+  let profileId = config.deploymentProfile;
   if (identity.kind === "profile") {
     // Profile token 是强绑定：忽略（并记 debug）调用方自报的头，避免越权。
     profileId = identity.profileId;
@@ -256,18 +277,18 @@ async function handleMcp(
       return;
     }
   }
-  const { server, transport } = await buildMcpServer(profileId, db, config);
+  const { server, transport } = await buildMcpServer(profileId, db, config, store);
   await transport.handleRequest(req, res);
   const sessionId = transport.sessionId;
   if (typeof sessionId === "string" && sessionId !== "") {
-    const existing = sessions.get(sessionId);
+    const existing = store.sessions.get(sessionId);
     if (existing !== undefined) {
       existing.lastSeen = Date.now();
     } else {
-      sessions.set(sessionId, { profileId, server, transport, lastSeen: Date.now() });
+      store.sessions.set(sessionId, { profileId, server, transport, lastSeen: Date.now() });
     }
     logger.info(`MCP 会话建立: ${sessionId} (profile=${profileId})`);
-    sweepSessions();
+    store.sweep();
     return;
   }
   // 未建立会话（典型：缺 mcp-session-id 的非 initialize 请求，被 transport 直接拒绝）：
@@ -293,40 +314,64 @@ function isProbeExemptPath(url: string): boolean {
   return pathname === "/healthz" || pathname === "/readyz";
 }
 
-/** HTTP 入口（/mcp 走 MCP，其余走状态页）；导出以便不启动调度器即可测试 */
+/** HTTP 入口（/mcp 走 MCP，其余走运维端点）；导出以便不启动调度器即可测试 */
 export interface HttpHandlerHooks {
   /**
    * 在途请求追踪（P2-8）。MCP 请求按 **handler Promise** 计（工具执行本身），
    * 其余请求按响应结束/连接关闭计 —— MCP 的 SSE 长连接不参与，避免停机白等。
    */
   inFlight?: InFlightTracker;
-  /**
-   * 停机拒绝新请求。由 daemon 的 server 包装层在 `inflight.closed` 时返回 true 后处理，
-   * 这里只在入口再兜一次（防止测试直接调 handler 时漏判）。
-   */
+}
+
+/** 可直接传给 http.createServer，并附带实例隔离的会话生命周期方法（避免全局单例串扰） */
+export interface HttpHandler {
+  (req: IncomingMessage, res: ServerResponse): void;
+  sweepSessions(nowMs?: number): number;
+  closeStandaloneSse(): void;
+  closeSessions(): void;
 }
 
 export function createHttpHandler(
   config: ResolvedConfig,
   db: DatabaseSync,
   hooks: HttpHandlerHooks = {},
-): (req: IncomingMessage, res: ServerResponse) => void {
+): HttpHandler {
+  const store = createSessionStore();
+  // 预计算配置 token 摘要 + 单请求级缓存：限流层与业务路由共享同一份解析结果，
+  // 同一 HTTP 请求最多对传入 Bearer token 做一次 SHA-256。
+  const identityResolver = createIdentityResolver(config.webApiToken, config.profileTokens);
+  const requestIdentityCache = new WeakMap<IncomingMessage, Identity | null>();
+  const resolveReqIdentity = (req: IncomingMessage): Identity | null => {
+    if (requestIdentityCache.has(req)) {
+      return requestIdentityCache.get(req) ?? null;
+    }
+    const resolved = identityResolver.resolve(req.headers.authorization);
+    requestIdentityCache.set(req, resolved);
+    return resolved;
+  };
+
   // 运维端点（/healthz、/readyz、/metrics、/api/jobs）与 /mcp 共享 createHttpHandler 的 Host/Origin 守卫与限流。
-  const app = createOpsApp(config, db);
+  const app = createOpsApp(config, db, {
+    resolveRequestIdentity: (c) => {
+      const incoming = (c.env as { incoming?: IncomingMessage } | null | undefined)?.incoming;
+      if (incoming !== undefined) return resolveReqIdentity(incoming);
+      return identityResolver.resolve(c.req.header("Authorization"));
+    },
+  });
   const honoListener = getRequestListener(app.fetch);
   // Host/Origin 守卫：/mcp 与运维端点都没有 CSRF token，浏览器跨站请求（含 DNS rebinding：
   // 攻击者把域名解析到 127.0.0.1）会带着伪造 Host 直接访问。没有 Origin 的
   // 非浏览器客户端（Hermes/CLI/curl）照常放行。
   const guard = createRequestGuard(config);
-  // 固定窗口限流：公网（经 Lucky 反代）暴露后的兜底，避免一个来源把服务打满。
+  // 固定窗口限流：公网暴露后的兜底，避免一个来源把服务打满。
   // 双层计数：
   // - IP 桶对**每个**请求都计数：未鉴权 / 无效凭据 / 伪造 Bearer 都只能落在这里，
-  //   不能靠轮换 token 换桶（旧实现直接按任意 Bearer 指纹分桶，伪 token 即可绕过）；
+  //   不能靠轮换 token 换桶；
   // - 鉴权通过且带 Bearer 时才额外按 token 指纹计一层：同一人跨 IP 共用一个身份桶，
   //   不同人互不牵连。
   // /healthz 与 /readyz 不参与限流；/metrics 与业务接口同口径仍受限。
   const limiter = new FixedWindowLimiter(config.rateLimitPerMinute, 60_000);
-  return (req, res) => {
+  const handler = ((req: IncomingMessage, res: ServerResponse) => {
     const verdict = guard(req);
     if (!verdict.ok) {
       res.writeHead(verdict.status, {
@@ -337,10 +382,6 @@ export function createHttpHandler(
       return;
     }
     const url = req.url ?? "/";
-    // 探针豁免限流：/healthz 给 systemd/uptime，/readyz 给外部监控（高频轮询），
-    // 被 429 会误判成「服务不健康」。/metrics 带凭据且较重，仍参与限流。
-    // 只按**精确路径**豁免：`/healthz/../api/status` 这类原始 URL 会被 Hono/URL 归一化
-    // 成真实业务路由，用前缀匹配会让它整段跳过限流（公网可无限打 /api/*、刷鉴权失败日志）。
     if (config.rateLimitPerMinute > 0 && !isProbeExemptPath(url)) {
       const ipDecision = limiter.take(`ip:${clientAddress(req, config.trustProxy)}`);
       let denied: { allowed: boolean; retryAfterMs: number } | null = !ipDecision.allowed
@@ -348,15 +389,7 @@ export function createHttpHandler(
         : null;
       if (denied === null) {
         const presented = bearerToken(req.headers.authorization);
-        // query token 不参与限流：它只用于状态页首次引导，且会进 URL/日志。
-        const identity =
-          presented === undefined
-            ? null
-            : resolveIdentity({
-                masterToken: config.webApiToken,
-                profileTokens: config.profileTokens,
-                authorization: req.headers.authorization,
-              });
+        const identity = presented === undefined ? null : resolveReqIdentity(req);
         const tokenDecision =
           presented === undefined || identity === null
             ? { allowed: true, retryAfterMs: 0 }
@@ -365,8 +398,6 @@ export function createHttpHandler(
       }
       if (denied !== null) {
         incCounter("rate_limited_total");
-        // URL 里可能有 `?token=`（状态页引导）/`?sig=`（日历订阅）：日志前打码，
-        // 别让凭据因为「被限流」而原文落盘；来源同样可能来自 XFF，净化后落单行。
         logger.warn(
           `请求过于频繁，已限流: ${req.method ?? ""} ${maskSensitiveUrl(url)} from ${sanitizeLogText(clientAddress(req, config.trustProxy), 100)}`,
         );
@@ -382,7 +413,7 @@ export function createHttpHandler(
     if (req.url !== undefined && isMcpPath(req.url)) {
       // MCP 按 handler Promise 追踪（工具执行真正结束才算完），不跟 GET SSE 长连接走
       const done = req.method === "GET" ? undefined : hooks.inFlight?.begin();
-      handleMcp(req, res, db, config)
+      handleMcp(req, res, db, config, store, resolveReqIdentity)
         .catch((e) => {
           logger.error(`MCP 请求处理失败: ${errorMessage(e)}`);
           if (!res.writableEnded) {
@@ -403,11 +434,15 @@ export function createHttpHandler(
         .finally(() => done?.());
       return;
     }
-    // 其余（状态页/api/metrics/readyz）都是短响应：按响应结束/连接关闭计
+    // 其余（/healthz /readyz /metrics /api/jobs）都是短响应：按响应结束/连接关闭计
     const done = hooks.inFlight?.begin();
     if (done !== undefined) res.once("close", done);
     honoListener(req, res);
-  };
+  }) as HttpHandler;
+  handler.sweepSessions = (nowMs?: number) => store.sweep(nowMs);
+  handler.closeStandaloneSse = () => store.closeStandaloneSse();
+  handler.closeSessions = () => store.closeAll();
+  return handler;
 }
 
 export interface DaemonHandle {
@@ -535,6 +570,11 @@ export function scheduleJobCron(
 export async function startDaemon(env: NodeJS.ProcessEnv = process.env): Promise<DaemonHandle> {
   const config = loadConfig(env);
   setLogLevel(config.logLevel);
+  // 若配置了 QWeather JWT，启动阶段立即校验私钥可读性与 Ed25519 PKCS8 格式，
+  // 避免配错路径或权限后服务正常启动、直到次日早报才炸。
+  if (config.qweatherAuth?.mode === "jwt") {
+    config.qweatherAuth.signer.token();
+  }
   mkdirSync(config.dataDir, { recursive: true });
   // 单实例锁必须在任何写库动作之前：两个 daemon 同时跑会让 outbox 重复投递、定时任务
   // 重复触发。历史上只靠「端口被占」兜底，但占端口之前的窗口已经能写库。
@@ -553,6 +593,7 @@ export async function startDaemon(env: NodeJS.ProcessEnv = process.env): Promise
   }
 
   let httpServer: ReturnType<typeof createServer>;
+  let requestHandler: HttpHandler;
   let jobRunner: JobRunner;
   let inFlightHttp: InFlightTracker;
   let jobSpecs: { module: string; def: JobDef; expr: string }[];
@@ -569,7 +610,7 @@ export async function startDaemon(env: NodeJS.ProcessEnv = process.env): Promise
     // 在途 HTTP/MCP 请求追踪（P2-8）：停机时先拒绝新请求、再等在途收敛，最后才关库。
     // `httpServer.close()` 只停止 accept，keep-alive 上的 MCP 长连接仍能发新请求。
     inFlightHttp = createInFlightTracker();
-    const requestHandler = createHttpHandler(config, db, { inFlight: inFlightHttp });
+    requestHandler = createHttpHandler(config, db, { inFlight: inFlightHttp });
     httpServer = createServer((req, res) => {
       if (inFlightHttp.closed) {
         // 停机窗口内的新请求直接 503，并明确 Connection: close，让客户端重试到新实例
@@ -672,7 +713,7 @@ export async function startDaemon(env: NodeJS.ProcessEnv = process.env): Promise
     } catch (e) {
       logger.warn(`清理缓存失败: ${errorMessage(e)}`);
     }
-    sweepSessions();
+    requestHandler.sweepSessions();
   }, 20_000);
 
   logger.info(
@@ -773,9 +814,7 @@ export async function startDaemon(env: NodeJS.ProcessEnv = process.env): Promise
           }
         }
         // 主动关掉每个活跃 MCP 会话的独立 GET SSE 流，避免长连接或后续等待期间拖住停机
-        for (const session of sessions.values()) {
-          session.transport.closeStandaloneSSEStream();
-        }
+        requestHandler.closeStandaloneSse();
         // 在途 HTTP/MCP 请求：写工具可能正在处理（甚至正在 await 外部服务），直接
         // db.close() 会让客户端 500、重试还可能重复写。给一个有界等待（8s），收不回的
         // 长连接由后面的 closeAllConnections 强制收敛，只 warn 不阻塞停机。
@@ -794,7 +833,7 @@ export async function startDaemon(env: NodeJS.ProcessEnv = process.env): Promise
         await waitWithTimeout(waitForDrain(), drainGraceMs);
         // onStart 理论上也可能发布；关库前再清一次可能新排的 drain（未投出的行留待下次启动）。
         cancelPendingDrain();
-        for (const [id, session] of [...sessions]) dropSession(id, session);
+        requestHandler.closeSessions();
         httpServer.closeAllConnections();
         await serverClosed;
         setQweatherUsageSink(null);
