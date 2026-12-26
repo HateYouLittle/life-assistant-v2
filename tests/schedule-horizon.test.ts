@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { DateTime } from "luxon";
 import { now } from "../src/time.js";
-import { importYear } from "../src/core/holiday.js";
+import { holidayLookupYears, importYear } from "../src/core/holiday.js";
 import {
   createSchedule,
   getSchedule,
@@ -151,10 +151,12 @@ describe("schedule 物化前瞻（NEAR_HORIZON_DAYS）", () => {
     const env = makeTestEnv();
     try {
       takeYearsNeedingBackfill(); // 清掉同文件内前序用例的残留登记
+      const todayISO = now().toISODate() as string;
       const year = now().year;
-      const created = addWorkdayDaily(env, now().toISODate() as string);
+      const expectedYears = holidayLookupYears(todayISO);
+      const created = addWorkdayDaily(env, todayISO);
       assert.equal(occurrenceKeys(env, created.id).length, 0, "数据未就绪应暂停物化");
-      assert.deepEqual(takeYearsNeedingBackfill(), [year], "未就绪年份应被登记为待补齐");
+      assert.deepEqual(takeYearsNeedingBackfill(), expectedYears, "未就绪年份应被登记为待补齐");
 
       let fetches = 0;
       const offline = async (): Promise<unknown> => {
@@ -162,7 +164,12 @@ describe("schedule 物化前瞻（NEAR_HORIZON_DAYS）", () => {
         throw new Error("offline-in-test");
       };
       await tickSchedules(now(), envServices(env), env.db, offline);
-      assert.equal(fetches, 2, "一次 ensureYears 会依次尝试两个上游地址");
+      const expectedFetches = expectedYears.length * 2;
+      assert.equal(
+        fetches,
+        expectedFetches,
+        "一次 ensureYears 会对每个待补齐年份依次尝试两个上游地址",
+      );
       const meta = env.db
         .prepare("SELECT status, last_error FROM cn_holiday_years WHERE year = ?")
         .get(year) as { status: string; last_error: string };
@@ -171,7 +178,7 @@ describe("schedule 物化前瞻（NEAR_HORIZON_DAYS）", () => {
       assert.equal(occurrenceKeys(env, created.id).length, 0, "tick 不应物化未就绪年份");
 
       await tickSchedules(now(), envServices(env), env.db, offline);
-      assert.equal(fetches, 2, "6h 冷却内不得再次请求上游");
+      assert.equal(fetches, expectedFetches, "6h 冷却内不得再次请求上游");
     } finally {
       cleanupTestEnv(env);
     }

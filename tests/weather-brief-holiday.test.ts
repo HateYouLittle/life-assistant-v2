@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { DateTime } from "luxon";
-import { importYear } from "../src/core/holiday.js";
+import { holidayLookupYears, importYear } from "../src/core/holiday.js";
 import { setPushRoute } from "../src/core/notify.js";
 import { runDailyBrief } from "../src/modules/weather/index.js";
 import { TZ, todayIso } from "../src/time.js";
@@ -70,22 +70,22 @@ function dayOffset(n: number): string {
 }
 
 /**
- * 种入一段连续假期。year 一律取今天所在年：importYear 只写元数据与日期行，
- * dayType(今天) 由此拿到 ready 年份（跨年夹具也能按行命中，不受影响）。
+ * 种入一段连续假期，并确保今天及假期覆盖的跨年查询年份（12-25..12-31 需次年）均已就绪。
  */
 function seedHoliday(env: TestEnv, name: string, startOffset: number, days: number): void {
-  importYear(
-    env.db,
-    {
-      year: Number(todayIso().slice(0, 4)),
-      days: Array.from({ length: days }, (_, i) => ({
-        name,
-        date: dayOffset(startOffset + i),
-        isOffDay: true,
-      })),
-    },
-    "test",
-  );
+  const byYear = new Map<number, { name: string; date: string; isOffDay: boolean }[]>();
+  const neededYears = new Set<number>(holidayLookupYears(todayIso()));
+  for (let i = 0; i < days; i += 1) {
+    const date = dayOffset(startOffset + i);
+    const y = Number(date.slice(0, 4));
+    for (const ly of holidayLookupYears(date)) neededYears.add(ly);
+    const list = byYear.get(y) ?? [];
+    list.push({ name, date, isOffDay: true });
+    byYear.set(y, list);
+  }
+  for (const year of [...neededYears].sort((a, b) => a - b)) {
+    importYear(env.db, { year, days: byYear.get(year) ?? [] }, "test");
+  }
 }
 
 async function briefBody(env: TestEnv): Promise<string> {

@@ -16,6 +16,7 @@ npm run typecheck && npm run lint && npm run format:check && npm test && npm run
 ```
 - CI 顺序：`npm audit --omit=dev` → `typecheck` → `lint` → `format:check` → `test` → `build`。
 - 单文件测试：`node --import tsx/esm --test tests/<file>.test.ts`；本机收尾加跑 `npm run skill:check`。
+- `.env` 只会被 `start` / `dev` / `db:backup` / `db:cleanup:preview` / `db:restore` / `db:fingerprint` / `doctor` 及其 `dev:*` 变体通过 `--env-file-if-exists` 自动读取。
 
 ## 3. Conventions & Model Routing
 - ESM + `verbatimModuleSyntax`：相对 import 必须带 `.js` 后缀，纯类型用 `import type`；Biome 2 空格 / 100 列，禁 `any` 与 `!`。
@@ -26,5 +27,5 @@ npm run typecheck && npm run lint && npm run format:check && npm test && npm run
 1. **模块隔离**：`src/core/` 与 `src/server/` 严禁 import `src/modules/*` 内部；非 MCP 入口一律走 `registry.invokeTool()`。
 2. **参数白名单**：工具统一走 `defineActionTool`；注册层必须保留 `z.object(shape).passthrough()`，严禁让 zod 默认 strip 吃掉未知字段。
 3. **测试隔离**：测试中严禁启动真实 daemon；HTTP 测试用 `createHttpHandler` + 端口 `0`；必配 `makeTestEnv()` / `cleanupTestEnv()`。
-4. **外部接口与数据红线**：QWeather GeoAPI 禁缓存/批量落盘、4xx 严禁重试；勿提交 `data*/` 与真实 `.env`；勿再给历史 `audit_log` 接新写入方；改锁/备份/迁移/停机/跨年假日/一次性待办逻辑前先读 `docs/engineering-notes.md`。
+4. **外部接口与数据红线**：QWeather GeoAPI 禁缓存/批量落盘（例外：用户经 `weather locate` 显式选定的位置会作为该 Profile 的配置长期保存）、4xx 严禁重试；勿提交 `data*/` 与真实 `.env`；勿再给历史 `audit_log` 接新写入方；改锁/备份/迁移/停机/跨年假日/一次性待办逻辑前先读 `docs/engineering-notes.md`。
 5. **发布边界**：严禁未经用户确认执行 `git push`。
